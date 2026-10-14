@@ -186,6 +186,8 @@ def test_a_dependent_node_runs_after_its_upstream_and_sees_its_rows(monkeypatch)
 
 def test_a_failing_node_degrades_the_answer_instead_of_aborting_the_graph(monkeypatch):
     seen = []
+    activity = []
+    monkeypatch.setattr(ag.progress, "emit_for", lambda _tid, label: activity.append(label))
     _fake_agent(monkeypatch, seen, fail=("postgres",))
     plan = ag.validate_plan({"nodes": [
         {"id": "top", "source": "postgres", "task": "x", "depends_on": []},
@@ -201,6 +203,8 @@ def test_a_failing_node_degrades_the_answer_instead_of_aborting_the_graph(monkey
     # And the failure is visible in the drawn graph.
     drawn = {n["id"]: n["status"] for n in out["graph"]["nodes"]}
     assert drawn["top"] == "failed" and drawn["spend"] == "ok"
+    assert any("postgres" in label.lower() and "failed" in label for label in activity)
+    assert all("warehouse unreachable" not in label for label in activity)
 
 
 def test_independent_nodes_all_run(monkeypatch):

@@ -124,8 +124,7 @@ def run_orchestrated(prompt, user, history, model=None, conversation_id=None,
     if os.getenv("STUDIO_AGENT_GRAPH", "1").lower() not in ("0", "false", "no"):
         plan = agent_graph.plan_graph(prompt, sources, user, model)
         if plan.get("planned"):
-            progress.emit(f"planned {len(plan['nodes'])} agent(s): "
-                          + (plan.get("why") or "").strip())
+            progress.emit(f"planned {len(plan['nodes'])} agent(s)")
         else:
             progress.emit("fanning out to " + ", ".join(
                 roster.name_for(s["connector"].name) for s in sources))
@@ -203,7 +202,7 @@ def _fanout(prompt, sources, user, model):
             progress.emit_for(tid, f"{roster.name_for(conn.name)}: finished "
                                    f"({len(sub.get('rows') or [])} rows)")
         except Exception as e:
-            progress.emit_for(tid, f"{roster.name_for(conn.name)}: failed ({str(e)[:80]})")
+            progress.emit_for(tid, f"{roster.name_for(conn.name)}: failed")
             sub = {"text": f"(agent error: {e})", "sql": None, "columns": [],
                    "rows": [], "chart": None, "panels": [], "errors": [str(e)]}
         sub["_source"] = conn.name
