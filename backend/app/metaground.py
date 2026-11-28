@@ -99,6 +99,21 @@ def _objects(source, allowed):
                 if col["description"]:
                     entry["description"] = col["description"]
                 out[ids[col["object_id"]]]["columns"].append(entry)
+    # An imported Ossie model's descriptions fill in where the catalog has
+    # none (ossie.py); the catalog's own description always wins.
+    try:
+        from . import ossie_store
+        notes = ossie_store.notes(source)
+    except Exception:
+        notes = {"objects": {}, "columns": {}}
+    for name, obj in out.items():
+        note = notes["objects"].get(name) or {}
+        if not obj.get("description") and note.get("description"):
+            obj["description"] = note["description"]
+        for col in obj["columns"]:
+            cnote = notes["columns"].get((name, col["name"])) or {}
+            if not col.get("description") and cnote.get("description"):
+                col["description"] = cnote["description"]
     return out
 
 
@@ -275,7 +290,8 @@ def relevance(source, prompt, objects, qvec=None):
     signal grounding uses — names, columns, descriptions, the certified
     metrics' names and synonyms, and meaning (Harrier). What auto routing
     (autoroute.py) compares across sources."""
-    ranked = score(prompt, objects, _definitions(source, objects))
+    ranked = score(prompt, objects, _definitions(source, objects)
+                   + _synonym_hints(source, objects))
     meaning = _by_meaning(source, prompt, objects, qvec)
     return _with_meaning(ranked, meaning) if meaning else ranked
 
@@ -302,7 +318,7 @@ def ground(source, prompt, allowed, *, limit=6, min_confidence=0.6, cutoff=0.35)
     if not objects:
         return None
     defs = _definitions(source, objects)
-    ranked = score(prompt, objects, defs)
+    ranked = score(prompt, objects, defs + _synonym_hints(source, objects))
     meaning = _by_meaning(source, prompt, objects)
     if meaning:
         ranked = _with_meaning(ranked, meaning)
@@ -357,6 +373,20 @@ def _definitions(source, objects):
         from . import metametrics
         return [d for d in metametrics.for_source(source, set(objects))
                 if d["status"] not in metametrics.INVALID and d.get("object") in objects]
+    except Exception:
+        return []
+
+
+def _synonym_hints(source, objects):
+    """Synonyms an imported Ossie model gives a table, shaped like a
+    definition for score(): they point grounding at the table the way a
+    metric's synonyms do ("purchases" finds the orders table). They are
+    never offered to the agent as a definition."""
+    try:
+        from . import ossie_store
+        return [{"object": name, "name": "", "synonyms": note["synonyms"]}
+                for name, note in ossie_store.notes(source)["objects"].items()
+                if name in objects and note.get("synonyms")]
     except Exception:
         return []
 

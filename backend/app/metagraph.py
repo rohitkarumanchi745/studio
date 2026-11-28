@@ -226,6 +226,8 @@ def init_tables():
     metaentities.init_tables()
     metametrics.init_tables()
     metacdc.init_tables()
+    from . import ossie_store
+    ossie_store.init_tables()
 
 
 # ── Discovery ────────────────────────────────────────────────────────────

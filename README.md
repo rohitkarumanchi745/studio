@@ -2101,6 +2101,76 @@ How events are handled:
   `STUDIO_METAGRAPH_TOMBSTONE_DAYS` (30). A disconnected source is hidden and
   leaves the Neo4j mirror; a deleted connection's objects become tombstones.
 
+### Apache Ossie — the graph in an open format
+
+[Apache Ossie](https://ossie.apache.org/) (incubating, formerly Open Semantic
+Interchange) is a YAML/JSON format for semantic models (datasets, fields, keys,
+relationships, metrics, AI context) and an ontology layer above them
+(`ossie.py`). The metadata graph reads and writes it **for every connector**.
+Each document is built from the graph's own record, so any source that
+discovery reaches through `list_tables` and `get_schema` is covered, with no
+warehouse call.
+
+**Export.** `GET /api/metagraph/ossie/sources/{source}` (`?format=json` for
+JSON) returns one source's semantic model:
+- **Datasets.** Every table and view the caller may read is a dataset. Its
+  `source` is the qualified name, and the catalog's primary key is included.
+- **Fields.** Every column is a field under its exact name. Its type is mapped
+  per dialect to `Integer`, `Decimal`, `Float`, `String`, `Boolean`, `Date`,
+  `Time`, `DateTime` or `DateTimeTz`. JSON, arrays, binary, geography and the
+  like are `Opaque`, and the physical type rides along.
+- **Relationships.** Only those a join plan may rely on (declared, verified,
+  observed) and whose many-to-one direction is known. Joins inferred from names
+  alone, and view and engine lineage, travel only under the `STUDIO` extension,
+  which Ossie carries but does not interpret.
+- **Metrics and dimensions.** Valid semantic-layer definitions become
+  dataset-scoped metrics and fields. A metric's expression is the SQL Studio
+  compiles for it: the portable form in `sql`, the source's own SQL under its
+  dialect (`POSTGRES`, `SNOWFLAKE`, `DATABRICKS`, …). Ossie has no dataset-level
+  filter, so a model's `filter` is folded into each metric's condition. A group
+  whose rows all fail it then shows 0 or empty instead of disappearing.
+  Fields and metrics share one namespace in Ossie, so a metric named like a
+  column becomes `<name>_metric`, keeping its own name as a synonym.
+- **Only what the caller may read.** Hidden tables, governance's
+  `deny_columns`, and any key, relationship or metric that reads them are left
+  out without a trace.
+
+`GET /api/metagraph/ossie/ontology` exports the canonical entities as an
+ontology. Each entity with a verified key is an `EntityType`, identified by a
+key `ValueType`. `GET /api/metagraph/ossie/mappings/{source}` maps each
+verified member column of a source to its entity. Proposals export as nothing.
+`GET /api/metagraph/ossie/export` returns everything in a zip, one document per
+file, because Ossie defines no bundle format. In Integrations, use **⬇ Export
+Ossie** above the Connected list, or **⬇ Ossie** on a source.
+
+**Import.** An administrator can load a model made by another tool (a
+Snowflake semantic view, a dbt project, a BI tool, through the Ossie
+converters) into one source: **⇧ Import Ossie**, or
+`POST /api/metagraph/ossie/import/preview` and then `…/import`.
+- **Datasets** are matched to the source's tables by qualified name.
+- **Relationships** become declared evidence, labelled "declared in the Ossie
+  model …". They are recomputed with the rest and dropped when a table or
+  column goes.
+- **Descriptions and synonyms** fill gaps for grounding and the export. The
+  catalog's own description always wins.
+- **Metrics come back as semantic-layer YAML to review.** The import itself
+  never changes the semantic layer. These translate, with field names resolved
+  to columns: `SUM`, `AVG`, `MIN`, `MAX`, `COUNT`, `COUNT(DISTINCT …)`,
+  `MEDIAN` and the 0.5 percentile, each optionally with `FILTER (WHERE …)`. A
+  filtered sum becomes Studio's filtered sum, which is 0 rather than empty
+  where no row matches. Anything else is listed with the reason. A model
+  Studio exported comes back exactly.
+- **Strict parsing.** Duplicate keys, YAML aliases, values JSON cannot
+  represent, and documents over 2 MB are refused. Every document, imported or
+  exported, is checked against the Ossie JSON Schemas vendored in
+  `backend/app/ossie_schemas/`, plus the spec's name rules.
+- `GET /api/metagraph/ossie/imports` lists imports and
+  `DELETE /api/metagraph/ossie/imports/{id}` removes one (administrators).
+
+The spec is the unreleased `0.3.0.dev0` draft. The schemas are pinned to one
+Ossie commit (`backend/app/ossie_schemas/NOTICE`), so moving to a newer draft is
+a deliberate update.
+
 ## Adversarial model benchmark — choose attackers with evidence
 
 The admin-only **Red team benchmark** turns attacker-model selection into a

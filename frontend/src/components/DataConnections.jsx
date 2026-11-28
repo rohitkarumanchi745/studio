@@ -27,7 +27,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, getUser } from "../api";
 import { CATEGORIES, FEATURED, MARKETPLACE, SourceIcon, metaFor } from "./sourceCatalog";
-import MetadataLine, { metadataText, useMetadataStatus } from "./MetadataLine";
+import MetadataLine, { OssieChip, metadataText, useMetadataStatus } from "./MetadataLine";
+import OssieImport from "./OssieImport";
+import { downloadOssie, downloadOssieBundle } from "../exporting";
 import { backdropClose } from "../backdrop";
 import DestinationsPanel from "./DestinationsPanel";
 import ClusterPanel, { CLUSTER_TILES } from "./ClusterPanel";
@@ -268,6 +270,21 @@ export default function DataConnections({ onClose }) {
   const scans = useMetadataStatus(isAdmin);
   const [rescanning, setRescanning] = useState([]);
   const [combining, setCombining] = useState("");  // the sign-in group being combined
+  const [ossieImport, setOssieImport] = useState(false);
+  const [ossieBusy, setOssieBusy] = useState("");   // a source exporting, or "*" for all
+
+  // A source, or every source ("*") with the entity ontology, as Apache Ossie.
+  async function exportOssie(name = "*") {
+    setOssieBusy(name);
+    setError("");
+    try {
+      await (name === "*" ? downloadOssieBundle() : downloadOssie(name));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setOssieBusy("");
+    }
+  }
 
   async function rediscover(names) {
     setRescanning((now) => [...now, ...names]);
@@ -395,9 +412,19 @@ export default function DataConnections({ onClose }) {
         <div className="conn-body">
           {!tile ? (
             <>
+              {isAdmin && !q.trim() && ossieImport && (
+                <OssieImport
+                  sources={signInGroups(tiles).flatMap((g) => g.sources.map((s) => s.name))
+                    .filter((name) => scans.byName[name]?.discovered_at)}
+                  onClose={() => setOssieImport(false)}
+                  onImported={(msg) => { setNote(msg); scans.reload(); }} />
+              )}
               {isAdmin && !q.trim() && (
                 <ConnectedSources tiles={tiles} scans={scans.byName} rescanning={rescanning}
                   onRediscover={rediscover} onCombine={combine} combining={combining}
+                  onOssie={exportOssie} onOssieAll={() => exportOssie("*")}
+                  ossieBusy={ossieBusy}
+                  onOssieImport={() => { setOssieImport(true); setError(""); setNote(""); }}
                   onPick={(id) => { setPicked(id); setError(""); setNote(""); }} />
               )}
               <Grid tiles={tiles} isAdmin={isAdmin} featured={!q.trim()}
@@ -497,7 +524,9 @@ export function combinable(group) {
  * combine in flight belong to the marketplace.
  */
 export function ConnectedSources({ tiles, scans, rescanning, onRediscover, onPick,
-                                   onCombine = null, combining = "" }) {
+                                   onCombine = null, combining = "", onOssie = null,
+                                   onOssieAll = null, onOssieImport = null,
+                                   ossieBusy = "" }) {
   const groups = signInGroups(tiles);
   if (!groups.length) return null;
   const names = groups.flatMap((g) => g.sources.map((s) => s.name));
@@ -512,6 +541,8 @@ export function ConnectedSources({ tiles, scans, rescanning, onRediscover, onPic
               disabled={running(inst.name)} title={`Read ${inst.name}'s tables and columns again`}>
         {running(inst.name) ? "discovering…" : "↻ Rediscover"}
       </button>
+      <OssieChip name={inst.name} summary={scans[inst.name]} busy={ossieBusy === inst.name}
+                 onExport={onOssie} />
     </span>
   );
 
@@ -519,11 +550,25 @@ export function ConnectedSources({ tiles, scans, rescanning, onRediscover, onPic
     <section className="conn-group conn-connected" aria-label="Connected sources">
       <div className="conn-group-title conn-connected-head">
         <span>Connected · {groups.length}</span>
-        {waiting.length > 0 && (
-          <button className="chip" onClick={() => onRediscover(waiting)}>
-            ↻ Rediscover {waiting.length} not scanned
-          </button>
-        )}
+        <span className="conn-connected-actions">
+          {waiting.length > 0 && (
+            <button className="chip" onClick={() => onRediscover(waiting)}>
+              ↻ Rediscover {waiting.length} not scanned
+            </button>
+          )}
+          {onOssieAll && (
+            <button className="chip" onClick={onOssieAll} disabled={!!ossieBusy}
+                    title="Every source as an Apache Ossie semantic model, with the entity ontology and its mappings, in one zip">
+              {ossieBusy === "*" ? "exporting…" : "⬇ Export Ossie"}
+            </button>
+          )}
+          {onOssieImport && (
+            <button className="chip" onClick={onOssieImport}
+                    title="Add relationships, descriptions and metric proposals from an Apache Ossie semantic model">
+              ⇧ Import Ossie
+            </button>
+          )}
+        </span>
       </div>
       <div className="conn-connected-list">
         {groups.map((g) => {

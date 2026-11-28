@@ -1314,6 +1314,15 @@ input:focus, select:focus, .composer-pill:focus-within { box-shadow: 0 0 0 1px v
 }
 .conn-connected-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .conn-connected-head .chip { text-transform: none; letter-spacing: 0; font-weight: 500; }
+.conn-connected-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+/* Apache Ossie import (OssieImport.jsx) */
+.ossie-import { margin-bottom: 14px; }
+.ossie-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.ossie-text { min-height: 180px; }
+.ossie-semantic { min-height: 140px; }
+.ossie-errors, .ossie-problems { margin: 6px 0; padding-left: 18px; font-size: 12.5px; }
+.ossie-preview .meta { margin-top: 2px; }
+.ossie-imports { margin-top: 10px; }
 /* Connected: one compact line per sign-in (ConnectedSources). */
 .conn-connected-list {
   border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface);

@@ -35,6 +35,34 @@ async function postForFile(path, payload, fallback) {
   return name;
 }
 
+/** GET `path` (under /api) and save what comes back, named as the server says. */
+export async function downloadFile(path, fallback) {
+  const headers = {};
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(`/api${path}`, { headers });
+  if (!res.ok) {
+    const detail = (await res.json().catch(() => ({}))).detail;
+    throw new Error((typeof detail === "string" && detail) || detail?.message
+      || `download failed (${res.status})`);
+  }
+  const name = attachmentName(res.headers.get("content-disposition"), fallback);
+  saveBlob(await res.blob(), name);
+  return name;
+}
+
+/** A source's Apache Ossie semantic model (backend app/ossie.py), as the
+ *  caller may see it. */
+export function downloadOssie(source) {
+  return downloadFile(`/metagraph/ossie/sources/${encodeURIComponent(source)}`,
+                      `${source}.semantic_model.yaml`);
+}
+
+/** Every source's Ossie model, the entity ontology and its mappings, zipped. */
+export function downloadOssieBundle() {
+  return downloadFile("/metagraph/ossie/export", "studio-ossie.zip");
+}
+
 /** One result as "csv" or "xlsx": {title, columns, rows, sql?, text?, source?}. */
 export function downloadTable(format, table) {
   return postForFile(`/export/${format}`, table, `studio-export.${format}`);
