@@ -1,0 +1,14 @@
+flowchart TB
+    p["Prompt"] --> emb["Harrier embedding · cosine<br/>(embed.py)"]
+    emb --> tier{"scope?"}
+    tier -->|"identical · cache band"| cache["cached plan · no model"]
+    tier -->|"in scope · learn band"| bit["BitNet · self-hosted, cheap"]
+    tier -->|"new · out of scope"| fr["Frontier LLM · Claude / GPT"]
+    bit -->|"fails / not trained yet"| fr
+    bit --> roll[("rollout + reward<br/>agent_traces")]
+    fr --> roll
+    roll --> grow["recurs + scores well →<br/>joins BitNet's scope"]
+    roll --> trainer["trainer (GPU recommended)<br/>scripts/train_online.py"]
+    trainer -->|"produces PEFT LoRA"| ad[("global tool_call adapter release")]
+    ad -.->|"convert + evaluate + publish GGUF"| bit
+    grow -.-> tier

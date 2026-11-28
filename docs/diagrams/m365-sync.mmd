@@ -1,0 +1,9 @@
+flowchart TB
+    signup["signup · new file"] --> auth["GraphAuth<br/>app-level · delegated"]
+    auth --> pull["pull OneDrive/SharePoint<br/>+ mail (client.py)"]
+    pull --> acl{"source ACL grants<br/>this user read?"}
+    acl -->|"no / unresolved"| skip["SKIP — fail closed"]
+    acl -->|"yes"| parse["parse docx·pptx·pdf·xlsx·eml"]
+    parse --> ing[("kag.ingest_bytes<br/>scope u:{user}")]
+    hook["Graph webhook + delta"] -.->|"nudge"| tick["m365_sync scheduler<br/>(worker, leased)"]
+    tick --> pull

@@ -1,0 +1,10 @@
+flowchart TB
+    gh["GitHub · main"] -->|push| build["Railway build · Dockerfile"]
+    build --> svc["studio service · uvicorn :$PORT<br/>API + built frontend · STUDIO_WORKER_MODE=external"]
+    build --> wk["worker service (optional) · python -m app.worker<br/>chat turns · autopilot / M365 tickers"]
+    svc --- pg[("Postgres · DATABASE_URL<br/>background_jobs · scheduler_leases")]
+    wk --- pg
+    svc --- rd[("Redis · REDIS_URL")]
+    svc --> hc["/health · healthcheck gate"]
+    classDef s fill:#1f6f4a,stroke:#2e9e6b,color:#fff
+    class pg,rd s

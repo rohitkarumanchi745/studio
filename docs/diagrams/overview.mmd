@@ -1,0 +1,14 @@
+flowchart TB
+    ask["You ask in<br/>plain English"]
+    ask --> sem["Semantic layer<br/>defined metrics"]
+    ask --> crew["Agent crew<br/>one per source"]
+    sem --> gate["Governed gate<br/>RBAC · guard · audit"]
+    crew --> gate
+    gate --> src[("Your data")]
+    src --> ans["Answer + chart"]
+    ans -.-> learn["Learns from<br/>every run"]
+
+    classDef store fill:#1f6f4a,stroke:#2e9e6b,color:#fff
+    classDef gatec fill:#2b4a7d,stroke:#3d6bb3,color:#fff
+    class src store
+    class gate gatec

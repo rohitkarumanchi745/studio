@@ -1,0 +1,10 @@
+flowchart TB
+    run["Runs<br/>chat · autopilot · crew"] --> roll[("agent_traces<br/>prompt · actions · reward · agents")]
+    pipe["Terminal pipeline outcomes"] --> local[("local owner trace<br/>typed private corpus when enrolled")]
+    roll --> fb["👍 / 👎 overwrites the heuristic reward"]
+    roll --> fail["recent failures → system prompt<br/>(immediate, in-context)"]
+    roll --> apo["APO distills low-reward traces<br/>→ prompts/system_learned.txt"]
+    roll -->|"one INSERT — agl_emit job"| q[["jobs.py · durable queue"]]
+    q -->|"worker does the HTTP"| agl[["Agent Lightning server<br/>RolloutCreate · EventCreate · RewardData"]]
+    fb -->|"reconciler sweep re-enqueues"| q
+    agl --> verl["/api/rollouts/terminal<br/>→ verl / GRPO"]

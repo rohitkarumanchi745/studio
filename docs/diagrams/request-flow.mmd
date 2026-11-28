@@ -1,0 +1,27 @@
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant API as FastAPI
+    participant S as Semantic layer
+    participant R as Router · cache/BitNet/frontier
+    participant A as Agent (LangGraph)
+    participant G as gateway.execute · RBAC+guard+gov+audit
+    participant W as Warehouse
+    participant L as Agent Lightning (trace now, server via the queue)
+
+    U->>API: "revenue by region"
+    API->>S: resolves to a defined metric?
+    alt in the semantic layer
+        S->>G: compiled canonical SQL (no model)
+    else novel prompt
+        API->>R: cache hit? BitNet learned it? else frontier
+        R->>A: prompt + source skill file (RBAC-scoped)
+        A->>G: run_sql(SELECT …)
+    end
+    G->>G: RBAC · read-only (SQL or Cypher) · allowlist + namespace · LIMIT
+    G->>W: execute (live — data changes every time)
+    W-->>G: columns + rows
+    G->>G: governance deny / mask / cap · audit_log(action = purpose)
+    G-->>API: rows + chart
+    API->>L: record rollout (prompt, sql, reward) + queue its delivery
+    API-->>U: answer + chart on the canvas
