@@ -15,7 +15,7 @@ from . import (auth, autopilot, catalog, chat, clusters, confluence, connections
                exports,
                freshness,
                governance, jobs, kag, kag_graph, keys, learned_rules, mcp, memory, metacdc, metagraph,
-               migrations,
+               migrations, ossie,
                policy_trajectories, pybuild,
                qcache, queries, redteam, repos, retention, semantic, sessions, supervisor,
                toolbuilder, trainer)
@@ -50,7 +50,8 @@ _ROUTERS = (auth.router, catalog.router, chat.router, dashboards.router,
             freshness.router, objectstore.router,
             semantic.router, autopilot.router, redteam.router, m365.router,
             connections.router, memory.router, learned_rules.router, retention.router,
-            metagraph.router, metacdc.router, exports.router, destinations.router,
+            metagraph.router, metacdc.router, ossie.router, exports.router,
+            destinations.router,
             clusters.router)
 for _router in _ROUTERS:
     app.include_router(_router, prefix="/api")

@@ -3,6 +3,7 @@
 // can ask for a fresh discovery.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { downloadOssie } from "../exporting";
 
 const KIND_WORDS = { table: ["table", "tables"], view: ["view", "views"] };
 
@@ -83,9 +84,35 @@ export function useMetadataStatus(enabled = true) {
   return { byName, reload };
 }
 
+/** "⬇ Ossie": download a source's Apache Ossie semantic model, once it has
+ *  been discovered (before that there is nothing to describe). Stateless:
+ *  whoever renders it owns the download in flight. */
+export function OssieChip({ name, summary, busy = false, onExport }) {
+  if (!summary?.discovered_at || !onExport) return null;
+  return (
+    <button className="chip" onClick={() => onExport(name)} disabled={busy}
+            title={`Download what Studio knows about ${name} as an Apache Ossie semantic model`}>
+      {busy ? "exporting…" : "⬇ Ossie"}
+    </button>
+  );
+}
+
 export default function MetadataLine({ name, summary, canRediscover, reload }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [exporting, setExporting] = useState(false);
+
+  async function exportOssie() {
+    setExporting(true);
+    setError("");
+    try {
+      await downloadOssie(name);
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setExporting(false);
+    }
+  }
 
   async function rediscover() {
     setBusy(true);
@@ -119,6 +146,7 @@ export default function MetadataLine({ name, summary, canRediscover, reload }) {
           {busy ? "discovering…" : "↻ Rediscover"}
         </button>
       )}
+      <OssieChip name={name} summary={summary} busy={exporting} onExport={exportOssie} />
       {error && <span className="error">{error}</span>}
     </div>
   );

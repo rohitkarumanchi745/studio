@@ -69,6 +69,13 @@ def init_tables():
         CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_rel_key ON meta_relationships(
             source, kind, from_object, from_columns, to_object, to_columns);
         CREATE INDEX IF NOT EXISTS idx_meta_rel_source ON meta_relationships(source);
+        CREATE TABLE IF NOT EXISTS meta_keys (
+            source TEXT NOT NULL,
+            object TEXT NOT NULL,
+            columns TEXT NOT NULL,
+            seen_at REAL NOT NULL,
+            PRIMARY KEY (source, object)
+        );
         """)
         c.commit()
 
@@ -341,10 +348,13 @@ def infer(objects, pks):
     return out
 
 
-def build(objects, constraints=None, views=None, lineage=None, history=()):
+def build(objects, constraints=None, views=None, lineage=None, history=(), imported=()):
     """All relationships for one source, merged by edge:
     {key: {"evidence": [...], "state", "confidence"}} where key is
-    (kind, from_object, from_columns, to_object, to_columns, directed)."""
+    (kind, from_object, from_columns, to_object, to_columns, directed).
+    `imported`: relationships an administrator imported from an Ossie
+    semantic model (ossie_store.relationships), declared like a foreign
+    key while both tables and all their columns still exist."""
     constraints = constraints or {}
     pks = {t: list(c) for t, c in (constraints.get("primary_keys") or {}).items()
            if t in objects}
@@ -359,6 +369,22 @@ def build(objects, constraints=None, views=None, lineage=None, history=()):
                  tuple(fk["to_columns"]), True),
                 {"type": "declared_fk", "label": f"declared foreign key {fk.get('name') or ''}"
                  .strip(), "confidence": 1.0})
+
+    for rel in imported or ():
+        a, b = rel.get("from"), rel.get("to")
+        same_edge = a == b and list(rel.get("from_columns") or []) == list(
+            rel.get("to_columns") or [])
+        if a not in objects or b not in objects or same_edge:
+            continue
+        fcols = [_columns(objects, a).get(str(c).lower()) for c in rel.get("from_columns") or []]
+        tcols = [_columns(objects, b).get(str(c).lower()) for c in rel.get("to_columns") or []]
+        if not fcols or None in fcols or None in tcols or len(fcols) != len(tcols):
+            continue
+        add(("join", a, tuple(c["name"] for c in fcols), b, tuple(c["name"] for c in tcols),
+             True),
+            {"type": "ossie_relationship",
+             "label": f"declared in the Ossie model {rel.get('model') or ''}".strip(),
+             "confidence": 1.0})
 
     resolve = resolver(objects)
 
@@ -428,7 +454,8 @@ def build(objects, constraints=None, views=None, lineage=None, history=()):
     out = {}
     for key, evidence in merged.items():
         types = {e["type"] for e in evidence}
-        state = ("declared" if "declared_fk" in types or key[0] == "derived_from"
+        state = ("declared" if types & {"declared_fk", "ossie_relationship"}
+                 or key[0] == "derived_from"
                  else "observed" if types & {"view_join", "query_join"} else "inferred")
         out[key] = {"evidence": evidence, "state": state,
                     "confidence": max(e["confidence"] for e in evidence)}
@@ -483,16 +510,32 @@ def relate(source, lock=None):
     from .connectors import get_connector
     objects = _objects(source)
     connector = get_connector(source)
+    constraints = _read(connector, "describe_constraints")
+    try:
+        from . import ossie_store
+        imported = ossie_store.relationships(source)
+    except Exception:
+        log.warning("metagraph: Ossie imports for %s could not be read", source, exc_info=True)
+        imported = []
     rels = build(objects,
-                 constraints=_read(connector, "describe_constraints"),
+                 constraints=constraints,
                  views=_read(connector, "view_definitions"),
                  lineage=_read(connector, "lineage"),
-                 history=_history(source))
+                 history=_history(source),
+                 imported=imported)
     now = time.time()
     added = updated = removed = 0
     with db.connect() as c:
         if lock:
             lock(c, source)
+        if constraints is not None:
+            # The catalog's primary keys, for the Ossie export. Only when the
+            # read succeeded: a failed one must not erase keys known before.
+            c.execute("DELETE FROM meta_keys WHERE source=?", (source,))
+            for table, cols in (constraints.get("primary_keys") or {}).items():
+                if table in objects and cols:
+                    c.execute("INSERT INTO meta_keys (source, object, columns, seen_at) "
+                              "VALUES (?,?,?,?)", (source, table, json.dumps(list(cols)), now))
         existing = {(r["kind"], r["from_object"], r["from_columns"], r["to_object"],
                      r["to_columns"]): dict(r) for r in c.execute(
             "SELECT * FROM meta_relationships WHERE source=?", (source,)).fetchall()}
@@ -529,6 +572,15 @@ def relate(source, lock=None):
             removed += 1
         c.commit()
     return {"relationships": len(rels), "added": added, "updated": updated, "removed": removed}
+
+
+def primary_keys(source):
+    """{object: [columns]}: the primary keys the catalog declared, as of the
+    last relationship computation."""
+    with db.connect() as c:
+        rows = c.execute("SELECT object, columns FROM meta_keys WHERE source=?",
+                         (source,)).fetchall()
+    return {r["object"]: json.loads(r["columns"]) for r in rows}
 
 
 def _rel_id(source, key):
