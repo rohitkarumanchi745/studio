@@ -353,15 +353,28 @@ def build(objects, constraints=None, views=None, lineage=None, history=(), impor
     {key: {"evidence": [...], "state", "confidence"}} where key is
     (kind, from_object, from_columns, to_object, to_columns, directed).
     `imported`: relationships an administrator imported from an Ossie
-    semantic model (ossie_store.relationships), declared like a foreign
-    key while both tables and all their columns still exist."""
+    semantic model (ossie_store.relationships). An imported edge is trusted
+    only when its target is a catalog key; otherwise it needs a review."""
     constraints = constraints or {}
     pks = {t: list(c) for t, c in (constraints.get("primary_keys") or {}).items()
            if t in objects}
+    unique = {t: [list(k) for k in keys] for t, keys in
+              (constraints.get("unique_keys") or {}).items() if t in objects}
     edges = {}
 
     def add(key, evidence):
         edges.setdefault(key, []).append(evidence)
+
+    def imported_column(table, name):
+        # Ossie planning saved the catalog's exact column spelling. A
+        # case-insensitive dict can collapse PostgreSQL's `id` and `"Id"`;
+        # only fall back to folded spelling when it is unambiguous.
+        columns = objects[table].get("columns") or []
+        exact = [c for c in columns if c["name"] == name]
+        if len(exact) == 1:
+            return exact[0]
+        folded = [c for c in columns if c["name"].casefold() == str(name).casefold()]
+        return folded[0] if len(folded) == 1 else None
 
     for fk in constraints.get("foreign_keys") or []:
         if fk.get("from") in objects and fk.get("to") in objects:
@@ -376,15 +389,24 @@ def build(objects, constraints=None, views=None, lineage=None, history=(), impor
             rel.get("to_columns") or [])
         if a not in objects or b not in objects or same_edge:
             continue
-        fcols = [_columns(objects, a).get(str(c).lower()) for c in rel.get("from_columns") or []]
-        tcols = [_columns(objects, b).get(str(c).lower()) for c in rel.get("to_columns") or []]
+        fcols = [imported_column(a, c) for c in rel.get("from_columns") or []]
+        tcols = [imported_column(b, c) for c in rel.get("to_columns") or []]
         if not fcols or None in fcols or None in tcols or len(fcols) != len(tcols):
             continue
+        # Both sides now contain catalog spellings. Folding again would let
+        # a distinct quoted column (e.g. id vs Id) borrow another column's key.
+        target = [c["name"] for c in tcols]
+        catalog_keys = ([pks[b]] if b in pks else []) + unique.get(b, [])
+        keyed = len(set(target)) == len(target) and any(
+            len(key) == len(target) and {str(c) for c in key} == set(target)
+            for key in catalog_keys)
         add(("join", a, tuple(c["name"] for c in fcols), b, tuple(c["name"] for c in tcols),
              True),
-            {"type": "ossie_relationship",
-             "label": f"declared in the Ossie model {rel.get('model') or ''}".strip(),
-             "confidence": 1.0})
+            {"type": "ossie_relationship" if keyed else "ossie_relationship_unverified",
+             "label": (f"declared in the Ossie model {rel.get('model') or ''}" if keyed
+                       else f"proposed by the Ossie model {rel.get('model') or ''}; "
+                            "target key not verified by the catalog").strip(),
+             "confidence": 1.0 if keyed else 0.5})
 
     resolve = resolver(objects)
 

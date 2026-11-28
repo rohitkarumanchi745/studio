@@ -415,7 +415,8 @@ export default function DataConnections({ onClose }) {
               {isAdmin && !q.trim() && ossieImport && (
                 <OssieImport
                   sources={signInGroups(tiles).flatMap((g) => g.sources.map((s) => s.name))
-                    .filter((name) => scans.byName[name]?.discovered_at)}
+                    .filter((name) => scans.byName[name]?.status === "ok"
+                      && scans.byName[name]?.ossie_exportable !== false)}
                   onClose={() => setOssieImport(false)}
                   onImported={(msg) => { setNote(msg); scans.reload(); }} />
               )}
@@ -556,7 +557,8 @@ export function ConnectedSources({ tiles, scans, rescanning, onRediscover, onPic
               ↻ Rediscover {waiting.length} not scanned
             </button>
           )}
-          {onOssieAll && (
+          {onOssieAll && Object.values(scans).some((s) =>
+            s?.status === "ok" && s?.ossie_exportable !== false) && (
             <button className="chip" onClick={onOssieAll} disabled={!!ossieBusy}
                     title="Every source as an Apache Ossie semantic model, with the entity ontology and its mappings, in one zip">
               {ossieBusy === "*" ? "exporting…" : "⬇ Export Ossie"}
@@ -913,11 +915,6 @@ export function ConnectForm({ tile, preset, defaultName, takenNames, onDone, onE
     } finally {
       setBusy("");
     }
-    setBusy("");
-    setProgress("");
-    onDone(done.length === 1
-      ? `Connected — “${done[0]}” is now a source in the chat picker (open a new chat or refresh to see it).`
-      : `Connected ${done.length} sources — ${done.join(", ")} — each scoped to its own schema.`);
   }
 
   // Re-point a built-in source. ONE namespace: it stays one source with one
@@ -1107,7 +1104,7 @@ export function ConnectForm({ tile, preset, defaultName, takenNames, onDone, onE
 
       {!replacing && trimmed && !nameUsable && (
         <div className="meta conn-warn">
-          {takenNames.has(trimmed) && !chosen.length
+          {takenNames.has(trimmed)
             ? `A source named “${trimmed}” already exists — pick another name.`
             : "Name must be 2–31 characters: lowercase letters, digits, - or _."}
         </div>

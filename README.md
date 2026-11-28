@@ -2106,10 +2106,11 @@ How events are handled:
 [Apache Ossie](https://ossie.apache.org/) (incubating, formerly Open Semantic
 Interchange) is a YAML/JSON format for semantic models (datasets, fields, keys,
 relationships, metrics, AI context) and an ontology layer above them
-(`ossie.py`). The metadata graph reads and writes it **for every connector**.
-Each document is built from the graph's own record, so any source that
-discovery reaches through `list_tables` and `get_schema` is covered, with no
-warehouse call.
+(`ossie.py`). The metadata graph reads and writes it for **SQL-addressable
+connectors**. Each document is built from the graph's own record, with no
+warehouse call. Neo4j/Cypher labels are excluded: representing them as SQL
+datasets would claim portability they do not have. An incomplete or unsettled
+metadata discovery also cannot be exported as a complete semantic model.
 
 **Export.** `GET /api/metagraph/ossie/sources/{source}` (`?format=json` for
 JSON) returns one source's semantic model:
@@ -2148,9 +2149,10 @@ Snowflake semantic view, a dbt project, a BI tool, through the Ossie
 converters) into one source: **⇧ Import Ossie**, or
 `POST /api/metagraph/ossie/import/preview` and then `…/import`.
 - **Datasets** are matched to the source's tables by qualified name.
-- **Relationships** become declared evidence, labelled "declared in the Ossie
-  model …". They are recomputed with the rest and dropped when a table or
-  column goes.
+- **Relationships** become graph evidence and are recomputed when tables or
+  columns change. They are trusted joins only when the target columns match a
+  catalog primary/unique key; otherwise they remain unverified until an admin
+  reviews them. An imported assertion alone is not a verified foreign key.
 - **Descriptions and synonyms** fill gaps for grounding and the export. The
   catalog's own description always wins.
 - **Metrics come back as semantic-layer YAML to review.** The import itself
@@ -2164,8 +2166,13 @@ converters) into one source: **⇧ Import Ossie**, or
   represent, and documents over 2 MB are refused. Every document, imported or
   exported, is checked against the Ossie JSON Schemas vendored in
   `backend/app/ossie_schemas/`, plus the spec's name rules.
+- **Exact binding.** A foreign catalog qualifier cannot be discarded to match
+  a local table. Preview reports unmatched datasets or relationships; import
+  refuses the entire document until every binding is resolved. Governed-away
+  columns cannot become imported keys or notes.
 - `GET /api/metagraph/ossie/imports` lists imports and
-  `DELETE /api/metagraph/ossie/imports/{id}` removes one (administrators).
+  `DELETE /api/metagraph/ossie/imports/{id}` removes one (administrators),
+  including imports for sources that are currently disconnected.
 
 The spec is the unreleased `0.3.0.dev0` draft. The schemas are pinned to one
 Ossie commit (`backend/app/ossie_schemas/NOTICE`), so moving to a newer draft is

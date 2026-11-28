@@ -57,11 +57,6 @@ def require_tool_adapter_sha256():
         in {"1", "true", "yes", "on"}
 
 
-def require_tool_adapter_sha256():
-    return (os.getenv("STUDIO_REQUIRE_TOOL_ADAPTER_SHA256") or "").strip().lower() \
-        in {"1", "true", "yes", "on"}
-
-
 def init_tables():
     with db.connect() as c:
         c.executescript(

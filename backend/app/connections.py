@@ -1,8 +1,9 @@
 """User-connected databases — add a warehouse from the UI, no env vars needed.
 
 An ADMIN connects a database (Postgres / Snowflake / Databricks / BigQuery /
-Neo4j) from the Data connections screen: pick a type, enter credentials, test,
-save. The connection becomes a first-class source in the picker, served by the
+Neo4j, or a Power BI semantic model) from the Data connections screen: pick a
+type, enter credentials, test, save. The connection becomes a first-class
+source in the picker, served by the
 SAME connector classes the env-configured sources use — so the gateway guard,
 RBAC, governance masking and skill files apply to it unchanged.
 
@@ -803,7 +804,8 @@ def _decrypt(token):
 #: Env-configured connector classes that can seed sources pinned to another
 #: schema, and the connection type each one corresponds to.
 _ENV_TYPES = ((PostgresConnector, "postgres"), (SnowflakeConnector, "snowflake"),
-              (DatabricksConnector, "databricks"), (BigQueryConnector, "bigquery"))
+              (DatabricksConnector, "databricks"), (BigQueryConnector, "bigquery"),
+              (PowerBIConnector, "powerbi"))
 
 
 def _env_parent(name):

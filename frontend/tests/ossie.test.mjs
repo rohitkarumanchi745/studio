@@ -16,7 +16,8 @@ const bundle = await build({
   stdin: {
     contents: `export {OssieChip} from "./src/components/MetadataLine.jsx";
       export {ConnectedSources} from "./src/components/DataConnections.jsx";
-      export {default as OssieImport, OssiePreview, importSummary, refusal}
+      export {default as OssieImport, OssiePreview, importSummary, refusal,
+              selectedImportSource, previewIsCurrent}
         from "./src/components/OssieImport.jsx";`,
     resolveDir: frontend, loader: "jsx",
   },
@@ -28,7 +29,8 @@ compiled.filename = path.join(frontend, "ossie-test.cjs");
 compiled.paths = Module._nodeModulePaths(frontend);
 compiled.require = (id) => require(id);
 compiled._compile(bundle.outputFiles[0].text, compiled.filename);
-const { OssieChip, ConnectedSources, OssieImport, OssiePreview, importSummary, refusal } =
+const { OssieChip, ConnectedSources, OssieImport, OssiePreview, importSummary, refusal,
+        selectedImportSource, previewIsCurrent } =
   compiled.exports;
 
 const NOW = 1_800_000_000;
@@ -45,6 +47,10 @@ test("⬇ Ossie appears once a source is discovered, and only with an exporter",
     assert.equal(renderToStaticMarkup(React.createElement(OssieChip, { name: "shop", ...props })),
                  "");
   }
+  assert.equal(renderToStaticMarkup(React.createElement(OssieChip, {
+    name: "neo4j", summary: { ...FOUND, ossie_exportable: false }, onExport() {} })), "");
+  assert.equal(renderToStaticMarkup(React.createElement(OssieChip, {
+    name: "shop", summary: { ...FOUND, status: "partial" }, onExport() {} })), "");
   assert.match(renderToStaticMarkup(React.createElement(OssieChip,
     { name: "shop", summary: FOUND, busy: true, onExport() {} })), /disabled="".*exporting…/);
 });
@@ -94,4 +100,24 @@ test("the import panel asks for a discovered source first", () => {
     { sources: ["shop", "ledger"], onClose() {} }));
   assert.match(some, /<option value="shop" selected="">shop<\/option><option value="ledger">/);
   assert.match(some, /Preview<\/button><button class="chip primary" disabled="">Import/);
+});
+
+test("a source arriving after mount becomes the effective import target", () => {
+  assert.equal(selectedImportSource([], ""), "");
+  assert.equal(selectedImportSource(["shop", "ledger"], ""), "shop");
+  assert.equal(selectedImportSource(["shop", "ledger"], "ledger"), "ledger");
+  // A disconnected source must not remain selected when the prop changes.
+  assert.equal(selectedImportSource(["shop"], "ledger"), "shop");
+});
+
+test("a delayed preview cannot authorize a changed source or document", () => {
+  const requested = { source: "shop", document: "name: first" };
+  assert.equal(previewIsCurrent(requested, requested, 3, 3), true);
+  // A text edit or source change while the preview is in flight invalidates it.
+  assert.equal(previewIsCurrent(requested,
+    { source: "shop", document: "name: second" }, 3, 4), false);
+  assert.equal(previewIsCurrent(requested,
+    { source: "ledger", document: "name: first" }, 3, 3), false);
+  // A later preview request also supersedes the response from the earlier one.
+  assert.equal(previewIsCurrent(requested, requested, 3, 4), false);
 });

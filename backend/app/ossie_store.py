@@ -35,8 +35,24 @@ def imports(source):
         rows = [dict(r) for r in c.execute(
             "SELECT * FROM meta_ossie_imports WHERE source=? ORDER BY applied_at",
             (source,)).fetchall()]
-    for r in rows:
-        r["resolved"] = json.loads(r["resolved"] or "{}")
+    return _decoded(rows)
+
+
+def all_imports():
+    """Persisted imports, including those for disconnected sources.
+
+    An administrator must still be able to inspect or delete an import before
+    reconnecting the source; active metadata readers continue to use imports().
+    """
+    with db.connect() as c:
+        rows = [dict(r) for r in c.execute(
+            "SELECT * FROM meta_ossie_imports ORDER BY applied_at").fetchall()]
+    return _decoded(rows)
+
+
+def _decoded(rows):
+    for row in rows:
+        row["resolved"] = json.loads(row["resolved"] or "{}")
     return rows
 
 

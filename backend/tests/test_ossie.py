@@ -256,6 +256,13 @@ def test_identifiers_stay_bare_only_when_regular():
     assert ossie.portable("SUM(amount) FILTER (WHERE status = 'paid')")
     assert not ossie.portable("amount::numeric")
     assert not ossie.portable("`amount` + 1")
+    assert not ossie.portable("TRY_TO_NUMBER(amount)")
+    assert not ossie.portable("SELECT amount FROM orders")
+    assert ossie._expression("SUM(amount)", "SUM(amount)", "snowflake") == {
+        "sql": "SUM(amount)", "dialects": [{"dialect": "SNOWFLAKE", "expression": "SUM(amount)"}]}
+    assert ossie._expression("TRY_TO_NUMBER(amount)", "TRY_TO_NUMBER(amount)",
+                             "snowflake") == {"dialects": [{"dialect": "SNOWFLAKE",
+                                                               "expression": "TRY_TO_NUMBER(amount)"}]}
 
 
 def test_names_qualify_and_match_whatever_the_connector_reports():
@@ -268,12 +275,28 @@ def test_names_qualify_and_match_whatever_the_connector_reports():
     assert ossie._physical(dbx["main.sales.orders"]) == "main.sales.orders"
     assert ossie._physical({"name": "Order Items", "namespace": "Sales"}) == '"Sales"."Order Items"'
     assert ossie._physical({"name": "events", "namespace": None}) == "events"
-    assert ossie._match_object("analytics.public.orders", pg) == "orders"
+    assert ossie._match_object("analytics.public.orders", pg, "postgres") is None
+    assert ossie._match_object("other_db.public.orders", pg, "postgres") is None
     assert ossie._match_object("PUBLIC.ORDERS", pg) == "orders"
-    assert ossie._match_object('"PUBLIC".orders', pg) is None    # quoted parts match exactly
+    assert ossie._match_object('"PUBLIC".orders', pg, "postgres") is None
     assert ossie._match_object("orders", dbx) == "ambiguous"
     assert ossie._match_object("sales.orders", dbx) == "main.sales.orders"
     assert ossie._match_object("SELECT * FROM orders", pg) is None
+    assert ossie._physical({"name": "public.Order.Items", "namespace": "public"}) == \
+        'public."Order.Items"'
+    assert ossie._match_object('public."Order.Items"', {
+        "public.Order.Items": {"namespace": "public"}}, "postgres") == "public.Order.Items"
+
+
+def test_import_identity_respects_engine_case_rules():
+    from app import ossie, queryguard
+    pg = {"orders": {"namespace": "public"}, "Orders": {"namespace": "public"}}
+    assert ossie._match_object("public.orders", pg, "postgres") == "orders"
+    assert ossie._match_object('public."Orders"', pg, "postgres") == "Orders"
+    assert ossie._match_object("public.Orders", pg, "postgres") == "orders"
+    columns = {queryguard._catalog_canon(name, "postgres"): name for name in ("id", "Id")}
+    assert ossie._field_column({"expression": {"sql": "Id"}}, columns, "postgres") == "id"
+    assert ossie._field_column({"expression": {"sql": '"Id"'}}, columns, "postgres") == "Id"
 
 
 # ── Export ───────────────────────────────────────────────────────────────
@@ -310,12 +333,32 @@ def test_a_source_exports_as_a_valid_semantic_model(env):
     assert ext["ossie_commit"] == env.ossie.SPEC_COMMIT
 
 
+def test_non_sql_connector_does_not_export_invented_sql(env):
+    from app.connectors import get_connector
+    conn = get_connector("shop")
+    env.mp.setattr(conn, "ossie_sql_model", False)
+    assert env.mg._summary(ADMIN, "shop")["ossie_exportable"] is False
+    with pytest.raises(env.ossie.NothingToExport, match="SQL-addressable"):
+        env.ossie.semantic_model(ADMIN, "shop")
+    with pytest.raises(HTTPException) as exc:
+        env.ossie.export_source("shop", user=ADMIN)
+    assert exc.value.status_code == 409
+
+
+def test_partial_snapshot_cannot_claim_a_complete_semantic_model(env):
+    actual = env.mg._state
+    env.mp.setattr(env.mg, "_state", lambda source: {**actual(source), "status": "partial"})
+    with pytest.raises(env.ossie.NothingToExport, match="complete, settled snapshot"):
+        env.ossie.semantic_model(ADMIN, "shop")
+
+
 def test_metrics_carry_the_sql_studio_compiles(env):
     orders = dataset(model(env, ADMIN), "orders")
     revenue = metric(orders, "revenue")
     # The model's filter is folded into the metric's own condition.
-    assert revenue["expression"] == {"sql": "SUM(CASE WHEN (status <> 'test') AND "
-                                            "(status = 'paid') THEN amount ELSE 0 END)"}
+    expected_sql = "SUM(CASE WHEN (status <> 'test') AND (status = 'paid') THEN amount ELSE 0 END)"
+    assert revenue["expression"] == {"sql": expected_sql,
+                                     "dialects": [{"dialect": "SQLITE", "expression": expected_sql}]}
     assert revenue["datatype"] == "Float" and revenue["description"] == "Paid order value"
     assert revenue["ai_context"] == {"instructions": "Certified for answers in Studio.",
                                      "synonyms": ["sales", "turnover"]}
@@ -491,6 +534,8 @@ metrics:
     expression: { sql: SUM(orders.amount) / COUNT(order_notes.order_id) }
 """
 
+FROM_DBT_LOCAL = FROM_DBT.replace("source: analytics.main.orders", "source: orders")
+
 
 def _rel(env, source, frm, to):
     return next((r for r in env.mr.current(source, {o["name"] for o in env.mg.visible_objects(
@@ -501,7 +546,7 @@ def _rel(env, source, frm, to):
 def test_an_imported_model_enriches_the_graph(env):
     before = _rel(env, "shop", "order_notes", "orders")
     assert before is None or before["state"] == "inferred"
-    preview = env.ossie.preview_import(env.ossie.ImportIn(source="shop", document=FROM_DBT),
+    preview = env.ossie.preview_import(env.ossie.ImportIn(source="shop", document=FROM_DBT_LOCAL),
                                        user=ADMIN)
     assert [d["object"] for d in preview["datasets"]] == ["orders", "order_notes"]
     assert preview["problems"] == [
@@ -524,8 +569,15 @@ def test_an_imported_model_enriches_the_graph(env):
     assert why["orders.ratio"] == "it is not a single aggregate"
     assert "spans datasets" in why["revenue_per_note"]
 
-    result = env.ossie.apply_import(env.ossie.ImportIn(source="shop", document=FROM_DBT),
-                                   user=ADMIN)
+    with pytest.raises(HTTPException) as e:
+        env.ossie.apply_import(env.ossie.ImportIn(source="shop", document=FROM_DBT_LOCAL),
+                               user=ADMIN)
+    assert e.value.status_code == 400
+    assert env.ossie.list_imports(user=ADMIN)["imports"] == []
+    complete = env.ossie.parse(FROM_DBT_LOCAL)
+    complete["datasets"] = [d for d in complete["datasets"] if d["name"] != "ghost"]
+    result = env.ossie.apply_import(env.ossie.ImportIn(
+        source="shop", document=env.ossie.dump(complete)), user=ADMIN)
     rel = _rel(env, "shop", "order_notes", "orders")
     assert rel["state"] == "declared"
     assert "declared in the Ossie model shop_dbt" in [e["label"] for e in rel["evidence"]]
@@ -549,6 +601,35 @@ def test_an_imported_model_enriches_the_graph(env):
     after = _rel(env, "shop", "order_notes", "orders")
     assert after is None or after["state"] == "inferred"
     assert "description" not in dataset(model(env, ADMIN), "orders")
+
+
+def test_import_rejects_foreign_catalog_and_denied_columns(env):
+    foreign = env.ossie.parse(FROM_DBT)
+    foreign["datasets"] = [d for d in foreign["datasets"] if d["name"] != "ghost"]
+    preview = env.ossie.plan(ADMIN, "shop", foreign)
+    assert any("analytics.main.orders" in problem for problem in preview["problems"])
+    with pytest.raises(env.ossie.ImportRejected):
+        env.ossie.apply(ADMIN, "shop", foreign)
+    assert env.ossie.list_imports(user=ADMIN)["imports"] == []
+
+    safe = model(env, ADMIN)
+    customers = dataset(safe, "customers")
+    customers["fields"].append({"name": "exposed_email", "expression": {"sql": "email"},
+                                "description": "Private address"})
+    preview = env.ossie.plan(ADMIN, "shop", safe)
+    assert "customers\u0000email" not in preview["notes"]["columns"]
+    assert next(d for d in preview["datasets"] if d["dataset"] == "customers")["computed"] >= 1
+
+
+def test_disconnected_source_import_remains_manageable(env):
+    complete = env.ossie.parse(FROM_DBT_LOCAL)
+    complete["datasets"] = [d for d in complete["datasets"] if d["name"] != "ghost"]
+    result = env.ossie.apply(ADMIN, "shop", complete)
+    env.mp.setattr(env.mg, "_live_sources", lambda: ["ledger"])
+    imports = env.ossie.list_imports(user=ADMIN)["imports"]
+    assert len(imports) == 1 and imports[0]["connected"] is False
+    assert env.ossie.delete_import(result["id"], user=ADMIN)["removed"] is True
+    assert env.ossie.list_imports(user=ADMIN)["imports"] == []
 
 
 def test_studio_reads_its_own_export_back_exactly(env):
@@ -618,7 +699,7 @@ def test_an_imported_relationship_needs_both_tables_and_every_column():
                                                   {"name": "b_id", "type": "INTEGER"}]},
                "b": {"kind": "table", "columns": [{"name": "id", "type": "INTEGER"}]}}
     good = {"from": "a", "from_columns": ["B_ID"], "to": "b", "to_columns": ["id"], "model": "m"}
-    rels = metarelations.build(objects, imported=[
+    rels = metarelations.build(objects, constraints={"primary_keys": {"b": ["id"]}}, imported=[
         good, {**good, "from_columns": ["gone"]}, {**good, "to": "missing"}])
     declared = {k: v for k, v in rels.items() if v["state"] == "declared"}
     assert list(declared) == [("join", "a", ("b_id",), "b", ("id",), True)]

@@ -88,7 +88,8 @@ export function useMetadataStatus(enabled = true) {
  *  been discovered (before that there is nothing to describe). Stateless:
  *  whoever renders it owns the download in flight. */
 export function OssieChip({ name, summary, busy = false, onExport }) {
-  if (!summary?.discovered_at || !onExport) return null;
+  if (!summary?.discovered_at || summary.status !== "ok"
+      || summary.ossie_exportable === false || !onExport) return null;
   return (
     <button className="chip" onClick={() => onExport(name)} disabled={busy}
             title={`Download what Studio knows about ${name} as an Apache Ossie semantic model`}>
