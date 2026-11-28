@@ -1,0 +1,8 @@
+flowchart TB
+    q["User query"] --> sem{"Semantic cache<br/>role · source · table · signature"}
+    sem -- hit --> re["re-execute SQL via the gateway (cache_replay)<br/>RBAC + guard + governance → fresh rows"]
+    sem -- miss --> ag["Agent turn"]
+    ag --> pc["Prompt cache · system + skill prefix<br/>(Anthropic cache_control)"]
+    ag --> kv["KV reuse across turns<br/>history cache breakpoint"]
+    ag --> par["parallel schema fetch · util.pmap"]
+    ag --> st["cache the plan (SQL + chart)"]

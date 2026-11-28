@@ -1,0 +1,15 @@
+flowchart TB
+    q["Question"] --> p1["Source mapper"]
+    q --> p2["Dependency planner"]
+    q --> p3["Minimal graph planner"]
+    p1 -->|"proposal"| plan{"deterministic validation<br/>+ whole-plan election"}
+    p2 -->|"proposal"| plan
+    p3 -->|"proposal"| plan
+    plan --> w1["Postgres agent<br/>top accounts"]
+    w1 -->|"spawn_data_agent request"| gate{"server validates<br/>roster + budgets"}
+    gate -->|"bounded parent rows"| w2["Snowflake child agent<br/>spend for those accounts"]
+    plan --> w3["Databricks agent<br/>inventory"]
+    w1 --> agg["Reasoner / table combiner"]
+    w2 --> agg
+    w3 --> agg
+    agg --> ans["one answer or<br/>one guarded blended table"]

@@ -1,0 +1,78 @@
+flowchart TB
+    subgraph client["Browser — React + Vite · light Fluent / Data-Formulator UI"]
+        chat["Chat + Canvas + encoding shelf<br/>ask · fields→channels · pin · cross-filter"]
+        views["Semantic layer · Autopilot · Jobs<br/>Governance · Agents · Dashboards"]
+    end
+
+    subgraph api["FastAPI — one origin, API at /api/*"]
+        subgraph tiers["Answer tiers, in order"]
+            sem["semantic.py<br/>metric layer · one definition of truth"]
+            qc["qcache.py · semantic cache"]
+            route["router.py · learned-scope cascade"]
+        end
+        subgraph agents["Agent layer"]
+            orch["orchestrator.py · planned DAG / fan-out"]
+            agent["agent.py · LangGraph ReAct"]
+            auto["autopilot.py · proactive agents"]
+            sup["supervisor.py · risk + human-in-loop"]
+        end
+        vsql["queries.verify_sql · dashboards · catalog<br/>freshness · cache · supervised reads"]
+        gate["gateway.execute — the ONE data gate<br/>rbac · guard (SQL / Cypher) · limit · governance · audit"]
+        jobs["jobs.py · durable queue + worker<br/>chat turns · autopilot / M365 tickers (leased)"]
+        subgraph learn["Agent Lightning · learning"]
+            light["lightning.py · rollouts + reward<br/>+ delivery to an Agent Lightning server"]
+            tr["trainer.py · rollout stream + adapter registry"]
+            emb2["embed.py · Harrier"]
+            sess["sessions.py · serialize + prompt cache"]
+        end
+    end
+
+    subgraph state["State + cache"]
+        pg[("PostgreSQL")]
+        redis[("Redis · tile cache")]
+    end
+
+    subgraph data["Data connectors — run_query reachable only inside the gateway"]
+        src[("demo · Snowflake · Databricks<br/>Neo4j · Power BI · marketing")]
+        obj[("Object store · S3 / Azure / GCS<br/>DuckDB views")]
+        bq[("BigQuery · cost-capped")]
+    end
+
+    subgraph selfh["Self-hosted BitNet loop (CPU, self-hosted)"]
+        trn{{"trainer worker · scripts/train_online.py<br/>reward-filtered SFT / DPO LoRA"}}
+        srv{{"serving unit · gateway + vLLM / BitNet.cpp"}}
+    end
+
+    subgraph ext["External"]
+        llm{{"Frontier LLM · Claude / GPT (BYOK)"}}
+        harr{{"Harrier · embeddings"}}
+        mcp{{"MCP servers · built tools sandboxed"}}
+        plat{{"Platforms · Airflow / Databricks Jobs<br/>dbt Cloud / K8s-Spark / Ray Jobs"}}
+    end
+
+    client -->|JWT| tiers
+    tiers --> agents
+    sem --> vsql
+    vsql --> gate
+    agents --> gate
+    jobs -->|runs turns + tickers| agents
+    jobs --- pg
+    auto --> sup
+    route <--> llm
+    route <--> srv
+    gate --> data
+    obj -. spark output auto-registers .-> data
+    agents --> learn
+    light --> tr
+    tr -->|rollouts| trn
+    trn -. LoRA adapters .-> srv
+    emb2 <--> harr
+    agent -. tools .-> mcp
+    sup -. governed run .-> plat
+    api --> pg
+    api --> redis
+
+    classDef store fill:#1f6f4a,stroke:#2e9e6b,color:#fff
+    classDef extc fill:#2b4a7d,stroke:#3d6bb3,color:#fff
+    class pg,redis,src,obj,bq store
+    class llm,srv,trn,harr,mcp,plat extc

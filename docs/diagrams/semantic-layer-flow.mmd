@@ -1,0 +1,6 @@
+flowchart TB
+    Q["prompt"] --> R{resolves to a<br/>defined metric?}
+    R -- yes --> C["compile canonical SQL<br/>(deterministic, no model)"]
+    C --> V["verify_sql → gateway.execute<br/>RBAC + guard + governance + audit"]
+    V --> ANS["▣ Semantic layer answer"]
+    R -- no --> AG["cache → BitNet → agent"]

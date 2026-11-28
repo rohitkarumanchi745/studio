@@ -1,0 +1,10 @@
+flowchart TB
+    prompt["Natural-language request"] --> runtime["Governed runtime<br/>planner · graph · Airflow · Lightning recovery"]
+    runtime --> outcome["Observed topology, evidence<br/>and terminal outcomes"]
+    outcome --> store[("policy_trajectories<br/>Fernet ciphertext · HMAC scope")]
+    store --> trainer["Five-way balanced SFT or DPO<br/>full-context · no truncation"]
+    trainer --> candidate["Private PEFT candidate"]
+    candidate --> gate{"Pinned independent evaluation<br/>all five · task + safety · no regression"}
+    gate -->|pass| registry[("trajectory_policy registry<br/>exact scope + artifact provenance")]
+    registry -. "mount + attest + acknowledge" .-> isolated["Dedicated policy gateway"]
+    isolated -. "live invocation deliberately dormant" .-> runtime

@@ -1,0 +1,74 @@
+erDiagram
+    users ||--o{ conversations : owns
+    users ||--o{ dashboards : owns
+    users ||--o{ agent_traces : scores
+    users ||--o{ agent_sessions : serializes
+    users ||--o{ chat_tasks : "runs in background"
+    conversations ||--o{ messages : contains
+    conversations ||--o{ conversation_shares : "shared via"
+    dashboards ||--o{ dashboard_tiles : contains
+    users ||--o{ saved_queries : verifies
+    users ||--o{ supervised_jobs : submits
+    users ||--o{ query_cache : "semantic cache"
+    users ||--o{ background_jobs : enqueues
+
+    users {
+        text id PK
+        text email UK
+        text role
+    }
+    messages {
+        text id PK
+        text content "JSON: text, sql, rows, chart, author_role"
+    }
+    dashboard_tiles {
+        text id PK
+        text sql
+        text spec "chart spec v2"
+    }
+    agent_traces {
+        text id PK
+        double reward
+        text reward_source
+        int training_revision "monotonic feedback stream cursor"
+        double updated_at
+        text meta "agents, artifact"
+    }
+    agent_sessions {
+        text id PK
+        text messages
+        text prefix_hash
+        int cache_read_tokens
+    }
+    query_cache {
+        text signature
+        int seen
+        double avg_reward
+        text embedding "Harrier vector"
+    }
+    training_adapters {
+        text id PK
+        text scope "global | user_id | opaque user scope"
+        text kind "tool_call | user_style | trajectory_policy"
+        int version
+    }
+    policy_trajectories {
+        text id PK
+        int revision UK
+        text contract "one of five versioned contracts"
+        text scope "HMAC user or tenant identity"
+        text ciphertext "Fernet input, target, lineage, metadata"
+        double reward
+    }
+    background_jobs {
+        text id PK
+        text kind "chat_turn"
+        text status "queued | running | done | failed"
+        int attempts
+        double heartbeat_at
+    }
+    schema_migrations {
+        int version PK
+        text name
+        double applied_at
+    }
