@@ -1,38 +1,41 @@
 [← Studio](../README.md)
 
-# Studio documentation
+# Documentation
+
+Each page is a short overview. For the full technical detail, use the link at
+the end of each page, or browse [reference](reference/).
 
 **Using Studio**
 
-- [Overview](overview.md): what Studio does, pipelines and platform runs
-- [Agents](agents.md): the agent crew, open swarm, Autopilot, extensions
-- [Semantic layer](semantic-layer.md): one definition of truth per metric
-- [Visualization](visualization.md): charts, engines and dashboards
-- [Knowledge](knowledge.md): documents and Microsoft 365
+- [What Studio does](overview.md)
+- [Agents](agents.md)
+- [Semantic layer](semantic-layer.md)
+- [Visualization](visualization.md)
+- [Knowledge](knowledge.md)
 - [Sessions and background tasks](sessions.md)
 
-**Data and governance**
+**Data and security**
 
-- [Data connections](data-connections.md): connect a source from the UI
-- [Metadata graph](metadata-graph.md): discovery, relationships, Apache Ossie
-- [Security model](security.md): the data gate, RBAC, governance
-- [Data architecture](data-architecture.md): Studio's own state and caches
+- [Data connections](data-connections.md)
+- [Metadata graph](metadata-graph.md)
+- [Security](security.md)
+- [Data architecture](data-architecture.md)
 
 **Learning**
 
-- [Agent Lightning](agent-lightning.md): rollouts, rewards, delivery
-- [Self-hosted BitNet](bitnet.md): learned-scope routing and training
-- [Red team benchmark](red-team-benchmark.md): choosing attacker models
+- [Agent Lightning](agent-lightning.md)
+- [Self-hosted BitNet](bitnet.md)
+- [Red team benchmark](red-team-benchmark.md)
 
-**Operating Studio**
+**Running Studio**
 
 - [Architecture](architecture.md)
 - [Running Studio](running.md)
 - [Deployment](deployment.md)
-- [Configuration](configuration.md): every setting
+- [Configuration](configuration.md)
 - [Performance](performance.md)
 - [Tradeoffs](tradeoffs.md)
 - [Roadmap and limits](roadmap.md)
 
-Diagrams are images rendered from the sources in [diagrams](diagrams/), so they
-show on phones and in the GitHub app. Tap one to open it full size.
+Diagrams are images, so they show on phones and in the GitHub app. Tap one
+to see it full size.

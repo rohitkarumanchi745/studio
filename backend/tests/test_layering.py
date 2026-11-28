@@ -17,7 +17,7 @@ an ImportError at boot. This test makes the layering explicit and keeps it:
 * ``test_report_lazy_cycles`` — prints the strongly connected components of the
   lazy graph (and of the combined graph, for information) and asserts that
   only the cycles in INTENTIONAL_LAZY_CYCLES exist. Those encode real runtime
-  dependencies (see docs/architecture.md, "Import layering"), not layout accidents.
+  dependencies (see docs/reference/architecture.md, "Import layering"), not layout accidents.
 
 Pure stdlib (``ast``) so it runs anywhere the suite runs; no third-party deps.
 Run the file directly for an ad-hoc dump of both graphs.
@@ -67,7 +67,7 @@ BROKEN_EDGES = [
 # strongly connected component of the lazy graph (a superset is fine: the
 # assertion is that every real SCC is contained in one of these). Growing a
 # component or adding one must be a deliberate decision: update this list AND
-# docs/architecture.md ("Import layering").
+# docs/reference/architecture.md ("Import layering").
 INTENTIONAL_LAZY_CYCLES = [
     # db ⇄ bootstrap: db imports bootstrap at module level for demo_mode();
     #   bootstrap needs db only inside enforce() (runs after init_db()).
@@ -238,7 +238,7 @@ def test_report_lazy_cycles():
         f"new or grown lazy-import cycle(s) in app/: {unexpected}. Either break "
         "the cycle (move the pure helper into a leaf module) or, if it encodes a "
         "real runtime dependency, add it to INTENTIONAL_LAZY_CYCLES and document "
-        "it in docs/architecture.md (Import layering)."
+        "it in docs/reference/architecture.md (Import layering)."
     )
 
 
