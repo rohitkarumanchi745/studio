@@ -851,9 +851,14 @@ def _summary(user, source, objects=None):
     joins = [r for r in metarelations.current(source, names) if r["kind"] == "join"]
     fresh, reasons = metaentities.freshness(state, time.time(), tick_s=_TICK_SECONDS,
                                             full_s=_full_sync_seconds())
+    try:
+        from .connectors import get_connector
+        ossie_exportable = bool(getattr(get_connector(source), "ossie_sql_model", False))
+    except Exception:
+        ossie_exportable = False
     out = {"source": source, "status": state.get("status"), "discovered_at": state.get("ok_at"),
            "objects": len(objects), "kinds": kinds, "relationships": len(joins),
-           "freshness": fresh}
+           "freshness": fresh, "ossie_exportable": ossie_exportable}
     if user["role"] == "admin":
         held = json.loads(state["held_removals"]) if state.get("held_removals") else []
         out.update({"error": state.get("error"), "mirror_status": state.get("mirror_status"),

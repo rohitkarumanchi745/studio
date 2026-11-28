@@ -39,6 +39,7 @@ def _label(name):
 class GraphConnector(Connector):
     name = "neo4j"
     dialect = "cypher"
+    ossie_sql_model = False
 
     def _cfg(self):
         return {

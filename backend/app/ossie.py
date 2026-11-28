@@ -4,22 +4,24 @@ Apache Ossie (incubating, formerly Open Semantic Interchange) is a YAML/JSON
 specification for exchanging semantic models: datasets, fields, keys,
 relationships, metrics and AI context, plus an ontology layer above them. It
 is a document format, not a service. This module makes the metadata graph
-speak it, for every connector.
+speak it for SQL-addressable connectors.
 
 EXPORT. Each source's semantic model is built from the graph's own record:
 the objects and columns discovery wrote, the relationships metarelations
 keeps, the semantic layer's metrics and dimensions as metametrics checked
-them, and the primary keys the catalog declared. Discovery reaches any
-connector through list_tables and get_schema, so the export does too, and it
-makes no warehouse call. The canonical entities (metaentities) become an
+them, and the primary keys the catalog declared. Discovery reaches SQL-shaped
+connectors through list_tables and get_schema, so the export does too, and it
+makes no warehouse call. A Cypher label is not a SQL dataset. The canonical
+entities (metaentities) become an
 Ossie ontology, one concept per entity, with a mapping document per source
 tying each verified member column to its concept.
 
 IMPORT. An administrator can load an Ossie semantic model made by another
 tool (a Snowflake semantic view, a dbt project, a BI tool, through the Ossie
 converters) into one source's graph:
-- its relationships become declared evidence, recomputed with the rest
-  (metarelations.build) and dropped when a table or column goes away;
+- its relationships become graph evidence, trusted only when the catalog
+  verifies the target key or an administrator approves them, recomputed with
+  the rest (metarelations.build) and dropped when a table or column goes away;
 - its descriptions and synonyms reach grounding where the catalog has none;
 - its metrics come back as a semantic-layer YAML proposal. The semantic YAML
   stays the source of truth, so nothing is applied without review.
@@ -207,10 +209,37 @@ def ossie_dialect(dialect):
     return _OSSIE_DIALECTS.get(d) or (re.sub(r"[^A-Z0-9_]+", "_", d.upper()) or "ANSI_SQL")
 
 
+# The portable expression language is a *subset* of SQL, not just SQL with
+# ANSI quoting. Keep this list conservative: an unfamiliar function still
+# exports under the source dialect, but must not be advertised to other
+# engines as OSSIE_SQL_2026. These are functions defined by the pinned Ossie
+# expression language and used by Studio's semantic compiler.
+_PORTABLE_FUNCTIONS = frozenset({
+    "SUM", "COUNT", "AVG", "MIN", "MAX", "MEDIAN", "PERCENTILE_CONT",
+    "PERCENTILE_DISC", "STDDEV", "STDDEV_POP", "STDDEV_SAMP", "VARIANCE",
+    "VAR_POP", "VAR_SAMP", "DATE_TRUNC", "DATEADD", "DATEDIFF", "DATE_PART",
+    "YEAR", "QUARTER", "MONTH", "DAY", "DAYOFYEAR", "HOUR", "MINUTE",
+    "SECOND", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CONCAT",
+    "LENGTH", "LOWER", "UPPER", "TRIM", "LTRIM", "RTRIM", "LEFT", "RIGHT",
+    "SUBSTRING", "REPLACE", "SPLIT_PART", "POSITION", "COALESCE", "NULLIF",
+    "IF", "IFF", "IFNULL", "NVL", "NVL2", "ABS", "ROUND", "FLOOR",
+    "CEIL", "CEILING", "TRUNC", "TRUNCATE", "MOD", "SIGN", "POWER",
+    "SQRT", "EXP", "LN", "LOG", "LOG10", "GREATEST", "LEAST", "CAST",
+})
+_PORTABLE_PARENS = frozenset({"IN", "FILTER", "GROUP", "OVER", "WHEN", "AND",
+                              "OR", "NOT", "THEN", "ELSE", "IS", "BETWEEN"})
+_NON_EXPRESSION_WORDS = frozenset({
+    "SELECT", "FROM", "JOIN", "UNION", "INTERSECT", "EXCEPT", "INSERT",
+    "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "HAVING", "QUALIFY",
+    "LIMIT", "OFFSET",
+})
+_PORTABLE_PUNCT = frozenset("(),.+-*/%=<>!|")
+
+
 def portable(sql):
     """Whether an expression is written in syntax OSSIE_SQL_2026 shares: ANSI
-    double-quoted identifiers only, no `::` casts, no `$` names. Functions are
-    not checked; that is why the native form always travels alongside."""
+    double-quoted identifiers, supported functions and expression operators.
+    Unknown constructs are dialect-only rather than optimistically portable."""
     from . import queryguard
     try:
         toks, cleaned, spans = queryguard.lex(str(sql))
@@ -221,10 +250,29 @@ def portable(sql):
     for i, ((kind, text), (start, _end)) in enumerate(zip(toks, spans)):
         if kind == "ident" and cleaned[start] != '"':
             return False
-        if kind == "word" and "$" in text:
-            return False
-        if (kind, text) == ("punct", ":") and i + 1 < len(toks) and toks[i + 1] == ("punct", ":"):
-            return False
+        if kind == "word":
+            word = text.upper()
+            if "$" in text or word in _NON_EXPRESSION_WORDS:
+                return False
+            if i + 1 < len(toks) and toks[i + 1] == ("punct", "(") \
+                    and word not in _PORTABLE_FUNCTIONS | _PORTABLE_PARENS:
+                return False
+            if word == "WHERE" and not (i >= 2 and toks[i - 1] == ("punct", "(")
+                                        and toks[i - 2] == ("word", "FILTER")):
+                return False
+            if word == "GROUP" and i + 1 < len(toks) and toks[i + 1] == ("punct", "(") \
+                    and not (i >= 1 and toks[i - 1] == ("word", "WITHIN")):
+                return False
+        if kind == "punct":
+            if text not in _PORTABLE_PUNCT:
+                return False
+            if text == "|" and not ((i and toks[i - 1] == ("punct", "|")) or
+                                      (i + 1 < len(toks) and toks[i + 1] == ("punct", "|"))):
+                return False
+            if text == "!" and (i + 1 == len(toks) or toks[i + 1] != ("punct", "=")):
+                return False
+            if text == "-" and i + 1 < len(toks) and toks[i + 1] == ("punct", ">"):
+                return False             # JSON extraction in several dialects
     return True
 
 
@@ -234,16 +282,25 @@ def _expression(portable_sql, native_sql, dialect):
     out = {}
     if portable_sql and portable(portable_sql):
         out["sql"] = portable_sql
-    if native_sql and (native_sql != out.get("sql") or not out):
+    # The source's native form is not redundant: identical text can have
+    # different semantics across dialects (integer division and rounding,
+    # for example). Always carry the exact expression Studio executes.
+    if native_sql:
         out["dialects"] = [{"dialect": ossie_dialect(dialect), "expression": native_sql}]
     return out or None
 
 
 def _physical(obj):
     """What a dataset's `source` names: the object as its catalog qualifies
-    it — `schema.table`, or a full name the connector already reports."""
-    name, ns = str(obj["name"]), obj.get("namespace")
-    parts = name.split(".") if "." in name else ([*ns.split("."), name] if ns else [name])
+    it. A dot inside a table's own name is not another namespace component.
+    The connector's explicit namespace, when available, disambiguates it."""
+    name, ns = str(obj["name"]), str(obj.get("namespace") or "")
+    if ns:
+        prefix = ns + "."
+        table = name[len(prefix):] if name.startswith(prefix) else name
+        parts = [*ns.split("."), table]
+    else:
+        parts = [name]
     return ".".join(ident(p) for p in parts)
 
 
@@ -306,7 +363,9 @@ class NothingToExport(LookupError):
 def _dialect(source):
     try:
         from .connectors import get_connector
-        return str(getattr(get_connector(source), "dialect", "") or "")
+        # SQLConn's EngineDialect carries the identifier-folding rule learned
+        # from the actual engine. Keep that information for import matching.
+        return getattr(get_connector(source), "dialect", "") or ""
     except Exception:
         return ""
 
@@ -318,12 +377,20 @@ def semantic_model(user, source):
     Raises NothingToExport when nothing is visible: Ossie requires at least
     one dataset, and an empty document would tell a reader nothing true."""
     from . import governance, metagraph, metametrics, metarelations
+    from .connectors import get_connector
+
+    if not getattr(get_connector(source), "ossie_sql_model", False):
+        raise NothingToExport(f"{source} does not expose SQL-addressable datasets for Ossie")
 
     objects = metagraph.visible_objects(user, source)
     if not objects:
         raise NothingToExport(f"{source} has no discovered tables you may read")
     dialect = _dialect(source)
     state = metagraph._state(source) or {}
+    if state.get("status") != "ok":
+        raise NothingToExport(
+            f"{source} discovery is {state.get('status') or 'not available'}; "
+            "Ossie export needs a complete, settled snapshot")
     notes = ossie_store.notes(source)
     keys = metarelations.primary_keys(source)
     skipped = []
@@ -878,7 +945,7 @@ def parse(text):
             doc = json.loads(text, object_pairs_hook=_json_pairs, parse_constant=_no_constant)
         else:
             doc = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 (a SafeLoader)
-    except (ValueError, yaml.YAMLError) as exc:
+    except (TypeError, ValueError, yaml.YAMLError) as exc:
         raise ImportRejected([f"not valid YAML or JSON: {' '.join(str(exc).split())[:300]}"])
     if not isinstance(doc, dict):
         raise ImportRejected(["an Ossie document is a mapping at the top level"])
@@ -911,23 +978,29 @@ def _parts(ref):
     return parts if parts and not expect_name else None
 
 
-def _match_object(ref, objects):
+def _match_object(ref, objects, dialect=""):
     """The discovered object a dataset's `source` names: the same name parts
-    at the end, case-insensitively (exactly for a quoted part). None when
-    nothing matches, "ambiguous" when several do."""
+    at the end, interpreted with the connector's identifier rules. A written
+    qualifier beyond the catalog name is never discarded. None when nothing
+    matches, "ambiguous" when several do."""
+    from . import queryguard
     parts = _parts(ref)
     if not parts:
         return None
     hits = []
     for name, obj in objects.items():
-        own = str(name).split(".") if "." in str(name) else (
-            [*str(obj.get("namespace")).split("."), str(name)] if obj.get("namespace")
-            else [str(name)])
-        n = min(len(own), len(parts))
-        if n == 0:
+        ns = str(obj.get("namespace") or "")
+        table = str(name)
+        if ns:
+            prefix = ns + "."
+            if table.startswith(prefix):
+                table = table[len(prefix):]
+        own = [*ns.split("."), table] if ns else [table]
+        if len(parts) > len(own):
             continue
-        ok = all((p == o) if quoted else p.casefold() == o.casefold()
-                 for (p, quoted), o in zip(parts[-n:], own[-n:]))
+        ok = all(queryguard._canon(queryguard._Ident(p, quoted), dialect)
+                 == queryguard._catalog_canon(o, dialect)
+                 for (p, quoted), o in zip(parts, own[-len(parts):]))
         if ok:
             hits.append(name)
     if len(hits) > 1:
@@ -937,6 +1010,7 @@ def _match_object(ref, objects):
 
 def _field_column(field, columns, dialect):
     """The column a field exposes when its expression is one column name."""
+    from . import queryguard
     expression = field.get("expression") or {}
     sql = expression.get("sql")
     if not sql:
@@ -944,12 +1018,14 @@ def _field_column(field, columns, dialect):
                   if d.get("dialect") == ossie_dialect(dialect)]
         sql = native[0]["expression"] if native else None
     parts = _parts(sql) if sql else None
-    if not parts or len(parts) != 1:
+    if not parts:
+        return None
+    if len(parts) == 2 and parts[0] == ("source", False):
+        parts = parts[1:]
+    if len(parts) != 1:
         return None
     text, quoted = parts[0]
-    if quoted:
-        return text if text in columns.values() else None
-    return columns.get(text.casefold())
+    return columns.get(queryguard._canon(queryguard._Ident(text, quoted), dialect))
 
 
 def _synonyms(ai):
@@ -1002,8 +1078,8 @@ def _rewrite(fragment, match):
             third = toks[i + 2] if i + 2 < len(toks) else None
             if (kind == "word" and text.lower() == "source" and not has_source_field
                     and third and third[0] in ("word", "ident")):
-                column = (match["columns"].get(third[1].casefold()) if third[0] == "word"
-                          else third[1] if third[1] in match["columns"].values() else None)
+                column = match["columns"].get(queryguard._canon(
+                    queryguard._Ident(third[1], third[0] == "ident"), match["dialect"]))
                 if column is None:
                     return None, f"source.{third[1]} is not a column of {match['object']}"
                 out += [cleaned[at:start], ident(column)]
@@ -1109,7 +1185,7 @@ def plan(user, source, doc):
     """What importing `doc` into `source` would do, without doing any of it.
     Raises ImportRejected when the document is not valid Ossie or names no
     table of the source."""
-    from . import metagraph, semantic
+    from . import governance, metagraph, queryguard, semantic
     if "semantic_model" in doc and "datasets" not in doc:
         raise ImportRejected([
             "this is an earlier Ossie shape (a semantic_model list). Move one model to the "
@@ -1123,14 +1199,24 @@ def plan(user, source, doc):
     dialect = _dialect(source)
     problems, matches, datasets = [], {}, []
     for ds in doc["datasets"]:
-        obj = _match_object(ds["source"], objects)
+        obj = _match_object(ds["source"], objects, dialect)
         if obj in (None, "ambiguous"):
             problems.append(f"dataset {ds['name']}: {ds['source']} "
                             + ("matches several tables" if obj else
                                f"is not a table or view of {source}"))
             continue
-        columns = {str(c["name"]).casefold(): str(c["name"])
-                   for c in objects[obj].get("columns") or []}
+        visible_columns = governance.governed_schema(
+            source, obj, objects[obj].get("columns") or [])
+        columns = {}
+        for col in visible_columns:
+            name = str(col["name"])
+            canonical = queryguard._catalog_canon(name, dialect)
+            if canonical in columns and columns[canonical] != name:
+                # A connector that reports two columns with the same engine
+                # identity cannot bind either one safely.
+                columns[canonical] = None
+            elif canonical not in columns:
+                columns[canonical] = name
         fields = {}
         for f in ds.get("fields") or []:
             column = _field_column(f, columns, dialect)
@@ -1140,7 +1226,7 @@ def plan(user, source, doc):
                 "description": f.get("description"),
                 "synonyms": _synonyms(f.get("ai_context"))}
         matches[ds["name"].casefold()] = {"dataset": ds, "object": obj, "fields": fields,
-                                          "columns": columns}
+                                          "columns": columns, "dialect": dialect}
         datasets.append({"dataset": ds["name"], "object": obj,
                          "fields": sum(1 for f in fields.values() if f["column"]),
                          "computed": sum(1 for f in fields.values() if not f["column"])})
@@ -1215,6 +1301,8 @@ def apply(user, source, doc):
     the same model) and recompute the source's relationships with it."""
     from . import metagraph
     result = plan(user, source, doc)
+    if result["problems"]:
+        raise ImportRejected(result["problems"])
     resolved = {"relationships": result["relationships"], **result["notes"]}
     now = time.time()
     with db.connect() as c:
@@ -1242,7 +1330,8 @@ def remove(source, import_id):
         c.commit()
     if not getattr(cur, "rowcount", 0):
         return False
-    metagraph.refresh_now(source)
+    if source in metagraph._live_sources():
+        metagraph.refresh_now(source)
     return True
 
 
@@ -1360,14 +1449,14 @@ def list_imports(user=Depends(current_user)):
     from . import metagraph
     _admin(user)
     out = []
-    for source in metagraph._live_sources():
-        for row in ossie_store.imports(source):
-            resolved = row["resolved"]
-            out.append({"id": row["id"], "source": source, "model": row["model"],
-                        "applied_at": row["applied_at"],
-                        "relationships": len(resolved.get("relationships") or []),
-                        "notes": len(resolved.get("objects") or {})
-                        + len(resolved.get("columns") or {})})
+    live = set(metagraph._live_sources())
+    for row in ossie_store.all_imports():
+        resolved = row["resolved"]
+        out.append({"id": row["id"], "source": row["source"], "model": row["model"],
+                    "connected": row["source"] in live, "applied_at": row["applied_at"],
+                    "relationships": len(resolved.get("relationships") or []),
+                    "notes": len(resolved.get("objects") or {})
+                    + len(resolved.get("columns") or {})})
     return {"imports": out}
 
 

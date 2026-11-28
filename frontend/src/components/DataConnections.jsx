@@ -415,7 +415,8 @@ export default function DataConnections({ onClose }) {
               {isAdmin && !q.trim() && ossieImport && (
                 <OssieImport
                   sources={signInGroups(tiles).flatMap((g) => g.sources.map((s) => s.name))
-                    .filter((name) => scans.byName[name]?.discovered_at)}
+                    .filter((name) => scans.byName[name]?.status === "ok"
+                      && scans.byName[name]?.ossie_exportable !== false)}
                   onClose={() => setOssieImport(false)}
                   onImported={(msg) => { setNote(msg); scans.reload(); }} />
               )}
@@ -556,7 +557,8 @@ export function ConnectedSources({ tiles, scans, rescanning, onRediscover, onPic
               ↻ Rediscover {waiting.length} not scanned
             </button>
           )}
-          {onOssieAll && (
+          {onOssieAll && Object.values(scans).some((s) =>
+            s?.status === "ok" && s?.ossie_exportable !== false) && (
             <button className="chip" onClick={onOssieAll} disabled={!!ossieBusy}
                     title="Every source as an Apache Ossie semantic model, with the entity ontology and its mappings, in one zip">
               {ossieBusy === "*" ? "exporting…" : "⬇ Export Ossie"}

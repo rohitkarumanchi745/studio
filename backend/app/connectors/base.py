@@ -173,6 +173,8 @@ def jsonify_rows(rows):
 class Connector:
     name = "base"
     dialect = "ansi"
+    # A non-SQL connector opts out instead of exporting invented Ossie SQL.
+    ossie_sql_model = True
 
     def __init_subclass__(cls, **kw):
         super().__init_subclass__(**kw)
