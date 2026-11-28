@@ -68,7 +68,7 @@ def test_worker_spawns_child_absent_from_seed_in_next_wave_with_bounded_parent_r
 
     def run_agent(prompt, connector, table, allowed, schemas, history, user,
                   model=None, skill_md=None, kag_first=False, delegation=None,
-                  tool_profile="full"):
+                  tool_profile="full", swarm=None):
         seen.append({"source": connector.name, "prompt": prompt,
                      "profile": tool_profile, "delegation": delegation})
         if connector.name == "postgres":
@@ -215,6 +215,8 @@ def test_empty_parent_can_spawn_independent_child_but_not_parent_rows_child(monk
 
 
 def test_recursive_delegation_stops_at_depth_ceiling(monkeypatch):
+    # The closed graph's fixed ceiling; test_open_swarm covers the open one.
+    monkeypatch.setenv("STUDIO_AGENT_SWARM", "closed")
     _enable_frontier_delegation(monkeypatch)
     inbox_presence = []
 
@@ -239,7 +241,8 @@ def test_recursive_delegation_stops_at_depth_ceiling(monkeypatch):
         ("seed_snowflake_databricks", ag.MAX_SPAWN_DEPTH)]
 
 
-def test_child_validation_enforces_depth_and_total_node_ceiling():
+def test_child_validation_enforces_depth_and_total_node_ceiling(monkeypatch):
+    monkeypatch.setenv("STUDIO_AGENT_SWARM", "closed")
     request = {"source": "snowflake", "task": "new work", "context": "none",
                "reason": "needed"}
     depth_parent = {**_seed()["nodes"][0], "depth": ag.MAX_SPAWN_DEPTH}
@@ -268,6 +271,7 @@ def test_child_validation_enforces_depth_and_total_node_ceiling():
 
 
 def test_oversized_fallback_is_refused_before_any_worker_runs(monkeypatch):
+    monkeypatch.setenv("STUDIO_AGENT_SWARM", "closed")
     sources = _roster(*(f"source_{i}" for i in range(ag.MAX_NODES + 1)))
     monkeypatch.setenv("STUDIO_AGENT_GRAPH", "1")
     monkeypatch.setattr(ag.agent, "llm_available", lambda *a, **k: False)

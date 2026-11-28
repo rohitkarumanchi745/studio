@@ -266,6 +266,10 @@ def _safe_graph_meta(graph_meta):
     }
     if graph_meta.get("aggregate"):
         safe["aggregate"] = True
+    # Open swarm: the worker was shown other agents' posts, which its recorded
+    # prompt does not contain. Only the fact is kept, never the posts.
+    if _bounded_int(graph_meta.get("swarm_seen"), 0, 10_000) > 0:
+        safe["swarm"] = True
     return safe
 
 
@@ -297,7 +301,7 @@ def global_training_eligible(meta):
             legacy_dynamic = True
         if (str(graph.get("context_mode") or "").strip().lower() == "parent_rows"
                 or bool(graph.get("dynamic")) or legacy_dynamic
-                or bool(graph.get("aggregate"))):
+                or bool(graph.get("aggregate")) or bool(graph.get("swarm"))):
             return False
     conditioning = meta.get("conditioning_prompt")
     return not (isinstance(conditioning, str)
@@ -326,8 +330,9 @@ def record_agent_rollout(user, conversation_id, prompt, agent_name, role, sub,
             and _REFERENCE_CONTEXT_MARKER in str(actual_prompt)))
     dynamic_graph_context = bool(safe_graph and safe_graph["dynamic"])
     aggregate_graph_context = bool(safe_graph and safe_graph.get("aggregate"))
+    swarm_graph_context = bool(safe_graph and safe_graph.get("swarm"))
     unsafe_graph_conditioning = (private_graph_context or dynamic_graph_context
-                                 or aggregate_graph_context)
+                                 or aggregate_graph_context or swarm_graph_context)
     if unsafe_graph_conditioning:
         # Never persist the warehouse-derived context. Replacing it with the
         # root prompt also makes rollout_input() safe for diagnostics; the
@@ -346,6 +351,7 @@ def record_agent_rollout(user, conversation_id, prompt, agent_name, role, sub,
         trace_meta["conditioning_redacted"] = (
             "parent_rows" if private_graph_context else
             "dynamic_task" if dynamic_graph_context else
+            "swarm_board" if swarm_graph_context else
             "aggregate_results")
         trace_meta["global_train_eligible"] = False
     try:
@@ -392,6 +398,11 @@ def record_chat_trace(user, conversation_id, prompt, result, duration_ms, histor
     # did, is kept out of every training path, and that answer's text is not kept.
     from .general_tools import NO_TRAIN
     bing = (result.get("web_grounding") or {}).get("provider") in NO_TRAIN
+    # An open swarm's turn whose agents read each other's posts: its SQL may
+    # use ids no prompt contains, so it is no faithful prompt → SQL example.
+    graph = result.get("graph")
+    swarm = graph.get("swarm") if isinstance(graph, dict) else None
+    swarm_seen = isinstance(swarm, dict) and bool(swarm.get("seen"))
     try:
         tid = db.add_trace(
             user,
@@ -424,7 +435,9 @@ def record_chat_trace(user, conversation_id, prompt, result, duration_ms, histor
                               for h in (history or [])][-8:],
                   **({"bing_grounded": True, "web_grounded": True, "global_train_eligible": False}
                      if bing or any(h.get("web") or h.get("bing") for h in (history or []))
-                     else {})},
+                     else {}),
+                  **({"swarm_board": True, "global_train_eligible": False}
+                     if swarm_seen else {})},
         )
     except Exception:
         return None  # learning must never break answering

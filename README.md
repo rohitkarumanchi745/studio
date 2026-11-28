@@ -566,7 +566,7 @@ can still form the graph; if none survive, Studio falls back once to the classic
 all-accessible-source parallel fan-out. Formation metadata retains only planner
 identity, status, node/edge counts, selection, and agreement—never proposals,
 hidden reasoning, task prose, or provider errors. If that safe fallback would
-exceed the 12-node runtime budget, the turn asks for a narrower source scope before any
+exceed the runtime agent budget (24 in an open swarm, 12 closed), the turn asks for a narrower source scope before any
 worker runs; it never truncates sources or silently bypasses the budget.
 `STUDIO_AGENT_DYNAMIC_SPAWN=0` keeps the validated seed DAG but removes the
 delegation tool; `STUDIO_AGENT_GRAPH=0`
@@ -603,6 +603,59 @@ flowchart LR
 The skill file carries a fingerprint of `(dialect, allowed tables, schemas)` and
 rebuilds itself the moment a schema or a role's access changes — the **Skill
 files** view shows exactly what each agent knows.
+
+### Open swarm — agents that talk to each other
+
+By default the graph runs as an **open swarm** (`STUDIO_AGENT_SWARM=open`).
+The workers on one answer share a live board (`SwarmBoard` in `agent_graph.py`):
+
+- **Findings go up as soon as an agent finishes:** its answer, column names,
+  row count and up to 5 clipped rows. Any agent can build on any other's
+  result, not only on a declared upstream. A failed agent is posted as a bare
+  `failed` status, with no connector or provider error text.
+- **Agents talk while they work.** A frontier worker starts with a briefing of
+  who else is on the question and the newest posts it can see. It gets two
+  tools: `post_to_swarm`, to send a note to everyone or to one agent by source
+  name, and `read_swarm`. Agents that run at the same time can ask and answer
+  each other inside one wave. Nothing waits on a reply.
+- **Spawning opens up.** The budgets are settings instead of constants:
+  24 agents per answer, depth 4, 4 children per agent and 6 spawn requests per
+  agent by default, each clamped to a hard ceiling (64 / 8 / 8 / 12).
+- **Council children hear their parent.** A child spawned under the planning
+  council still runs a server-written task on the exact root request. Its
+  parent's request now reaches it as a board message addressed to it: data,
+  never the task.
+
+What stays shut:
+
+- **What may be read.** Every author on the board is a worker in the same
+  user's turn, querying through its RBAC-filtered connector. The board moves
+  nothing across a permission boundary.
+- **Posts are quoted data, not instructions.** Each read returns posts as JSON
+  lines inside a frame that says so: 600 characters a post, 6 posts and 6 reads
+  per agent, and `STUDIO_SWARM_MAX_POSTS` (default 48) for the whole answer.
+  Whitespace is collapsed, so no post can fake the frame's end.
+- **No new capabilities.** A post cannot query, spawn or change a task. Graph
+  workers keep the closed tool profile, and spawning still passes the server
+  broker.
+- **BitNet stays out.** Its trained contract is guarded SQL and charts, so it
+  gets no board. Keyless workers get none either. Their findings are still
+  posted, because the server writes those.
+- **Training data stays faithful.** A worker that was shown another agent's
+  post acted on something its recorded prompt doesn't contain. Its trace is
+  marked `graph.swarm`, redacted to the root prompt and kept out of shared
+  training and Agent Lightning. So is the turn's own trace.
+- **The planning council stays independent.** Its election compares
+  proposals, and proposals that copied each other would not be a vote.
+
+The answer's `graph` carries a `swarm` block: the limits, counts, and a
+transcript of the messages and requests, with typed `message` edges between
+agents. Findings in the transcript keep only status, row count and columns:
+their rows are already on the panels, and row retention must reach them. The
+live activity feed names who sent what to whom. Arrival order isn't
+deterministic, so node ids are stable but the transcript's order is not.
+`STUDIO_AGENT_SWARM=closed` restores the bounded graph described above, with
+no board.
 
 ### Verified SQL library
 
@@ -3463,6 +3516,10 @@ you in: the account is created unverified and the emailed 6-digit code
 | `STUDIO_AGENT_GRAPH_PLANNERS` | Number of independent graph-planning agents. Defaults to 3 and is hard-clamped to 1–3; lowering it saves provider calls but reduces independent structural comparison |
 | `STUDIO_AGENT_GRAPH_PLANNER_TIMEOUT_S` | Whole-council and per-provider planning deadline in seconds (default 30, clamped to 5–60) |
 | `STUDIO_AGENT_DYNAMIC_SPAWN` | Runtime worker delegation toggle (default on). Set `0`, `false`, or `no` to keep the seed DAG but omit `spawn_data_agent` and prevent dynamic child nodes |
+| `STUDIO_AGENT_SWARM` | `open` (default): graph workers share a live board and spawn within the `STUDIO_SWARM_*` budgets. `closed`, or any value other than `open`/`1`/`true`/`yes`/`on`, restores the bounded graph: 12 agents, depth 2, 3 children, 3 spawn requests per agent, no board |
+| `STUDIO_SWARM_MAX_AGENTS` | Open swarm: agents one answer may run, seeds and spawned children together (default 24, clamped to 2–64). An all-source question over more sources than this asks which to use |
+| `STUDIO_SWARM_MAX_DEPTH` / `STUDIO_SWARM_MAX_CHILDREN` / `STUDIO_SWARM_SPAWN_CALLS` | Open swarm: spawn depth (default 4, 1–8), children per agent (default 4, 1–8) and `spawn_data_agent` calls per agent (default 6, 1–12) |
+| `STUDIO_SWARM_MAX_POSTS` | Open swarm: notes the agents may post to the board per answer (default 48, 0–200). At `0`, agents still read each other's findings but cannot post |
 | `STUDIO_HISTORY_TURNS` | Prior turns replayed to the model each turn (default 8); sessions keep the full transcript |
 | `STUDIO_HISTORY_SQL_CHARS` | How much of each earlier answer's SQL rides along in that history (default 1500), so a follow-up — whichever model answers it — builds on the exact query; never its rows |
 | `STUDIO_LLM` | LangChain `init_chat_model` string — `anthropic:claude-sonnet-5`, `openai:gpt-4o`, … |
