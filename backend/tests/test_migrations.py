@@ -17,6 +17,7 @@ with every migration applied exactly once.
 Run from the backend directory:
     python -m pytest tests/test_migrations.py -q
 """
+import json
 import os
 import sqlite3
 import tempfile
@@ -28,7 +29,7 @@ os.environ.setdefault("STUDIO_DB_PATH", os.path.join(_TMP, "studio.db"))
 
 import pytest
 
-from app import chat, db, mcp, migrations, qcache, redteam, trainer
+from app import chat, db, mcp, migrations, qcache, redteam, sessions, trainer
 
 # Table -> columns a migration must add. Mirrors MIGRATIONS.
 EXPECTED = {
@@ -36,11 +37,12 @@ EXPECTED = {
     "conversations": ["folder_id"],
     "chat_tasks": ["steps", "user_message_id"],
     "mcp_servers": ["owner_id"],
-    "query_cache": ["seen", "avg_reward", "embedding"],
+    "query_cache": ["seen", "avg_reward", "embedding", "user_id"],
     "messages": ["reply_to"],
     "redteam_benchmarks": ["model_revision"],
     "training_adapters": ["sha256"],
     "agent_traces": ["updated_at", "training_revision"],
+    "agent_sessions": ["conversation_message_ids", "is_fork"],
     "user_memory": ["embedding", "updated_at"],
 }
 
@@ -79,6 +81,10 @@ CREATE TABLE training_adapters (
     status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL);
 CREATE TABLE agent_traces (
     id TEXT PRIMARY KEY, created_at REAL NOT NULL);
+CREATE TABLE agent_sessions (
+    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, conversation_id TEXT,
+    title TEXT NOT NULL, messages TEXT NOT NULL, created_at REAL NOT NULL,
+    updated_at REAL NOT NULL);
 CREATE TABLE user_memory (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, note TEXT NOT NULL, created_at REAL NOT NULL);
 """
@@ -183,6 +189,71 @@ def test_old_columns_get_working_defaults(old_db):
     raw.close()
 
 
+def test_session_fork_migration_marks_only_the_oldest_row_canonical(old_db):
+    raw = sqlite3.connect(old_db)
+    raw.execute("INSERT INTO agent_sessions "
+                "(id,user_id,conversation_id,title,messages,created_at,updated_at) "
+                "VALUES ('original','u','c','original','[]',1,1)")
+    raw.execute("INSERT INTO agent_sessions "
+                "(id,user_id,conversation_id,title,messages,created_at,updated_at) "
+                "VALUES ('fork','u','c','fork','[]',2,2)")
+    raw.commit()
+    raw.close()
+
+    migrations.apply_pending()
+    raw = sqlite3.connect(old_db)
+    assert raw.execute(
+        "SELECT id,is_fork FROM agent_sessions ORDER BY created_at").fetchall() == [
+            ("original", 0), ("fork", 1)]
+    raw.close()
+
+
+def test_upgrade_scrubs_legacy_graph_reference_rows_at_rest(fresh_path):
+    db.init_db()
+    user = {"id": "u", "email": "u@example.test", "role": "admin"}
+    marker_id = db.add_trace(
+        user, prompt="root marker", mode="agent:worker", source="demo",
+        sql="SELECT 1", reward=1.0,
+        meta={"root_prompt": "root marker",
+              "conditioning_prompt":
+                  "REFERENCE DATA: [[private-account-8841]]\nQuestion: spend"})
+    dynamic_id = db.add_trace(
+        user, prompt="root dynamic", mode="agent:worker", source="demo",
+        sql="SELECT 2", reward=1.0,
+        meta={"root_prompt": "root dynamic", "conditioning_prompt": "private-921",
+              "graph": {"node_id": "child", "spawned_by": "seed", "depth": 1,
+                        "dynamic": True, "context_mode": "none",
+                        "spawn_requests": [{"task": "private-921"}],
+                        "spawn_rejections": [{"reason": "private-921"}]}})
+    safe_id = db.add_trace(
+        user, prompt="safe", mode="agent:worker", source="demo",
+        sql="SELECT 3", reward=1.0,
+        meta={"root_prompt": "safe", "conditioning_prompt": "safe task"})
+
+    migrations.apply_pending()
+    raw = sqlite3.connect(fresh_path)
+    rows = dict(raw.execute(
+        "SELECT id,meta FROM agent_traces WHERE id IN (?,?,?)",
+        (marker_id, dynamic_id, safe_id)).fetchall())
+    raw.close()
+
+    marker = json.loads(rows[marker_id])
+    assert marker["conditioning_prompt"] == "root marker"
+    assert marker["global_train_eligible"] is False
+    assert "private-account-8841" not in rows[marker_id]
+
+    dynamic = json.loads(rows[dynamic_id])
+    assert dynamic["conditioning_prompt"] == "root dynamic"
+    assert dynamic["global_train_eligible"] is False
+    assert dynamic["graph"] == {
+        "node_id": "child", "spawned_by": "seed", "depth": 1,
+        "dynamic": True, "context_mode": "none", "spawned": [],
+        "spawn_request_count": 1, "spawn_rejection_count": 1,
+    }
+    assert "private-921" not in rows[dynamic_id]
+    assert json.loads(rows[safe_id])["conditioning_prompt"] == "safe task"
+
+
 # ── Fresh baseline: nothing to alter, versions still recorded ────────────
 
 def test_fresh_baseline_records_without_altering(fresh_path):
@@ -192,6 +263,7 @@ def test_fresh_baseline_records_without_altering(fresh_path):
     qcache.init_tables()
     redteam.init_tables()
     trainer.init_tables()
+    sessions.init_tables()
     _assert_complete(fresh_path)                          # baseline is complete
     before = {t: _columns(fresh_path, t) for t in EXPECTED}
 

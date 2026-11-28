@@ -27,7 +27,7 @@ import re
 # Write/DDL keywords, plus the extension/config statements a file-reading
 # engine (DuckDB) would need. Matched against individual identifier tokens, so
 # `created_at`, `'create'` and `"copy"` no longer trip it. Other modules
-# (supervisor, flow) reuse this as a write detector over raw text.
+# (supervisor) reuse this as a write detector over raw text.
 FORBIDDEN = re.compile(
     r"\b(insert|update|delete|drop|alter|create|grant|revoke|truncate|merge|copy|"
     r"call|execute|attach|detach|pragma|vacuum|replace|install|load|set|export|"
@@ -36,7 +36,7 @@ FORBIDDEN = re.compile(
 )
 
 # Lexical helper only — NOT the security boundary; validate() resolves refs
-# from tokens. Kept because governance, router, pipelines and chat read table
+# from tokens. Kept because governance, router and chat read table
 # names out of SQL with it, and widened (quoted/backticked/bracketed names, a
 # comment instead of a space) so those callers stop silently seeing zero tables
 # for `FROM "customers"` — that is what made PII masking skippable.
@@ -241,8 +241,28 @@ _BARE_FOLD = {
 }
 
 
+# A connector that LEARNED its engine's rule says so on its dialect
+# (connectors.sql_conn.EngineDialect.identifier_rule) — per connection, from
+# the engine's own answer, not from a vendor list:
+#   lower / upper   bare names fold that way; a quoted one is exact
+#   exact           names are taken as written, quoted or not
+#   quoted_only     the rule could not be learned: a bare name that has a case
+#                   is treated as unknown — it matches only the same bare
+#                   spelling (a CTE written the same way), never a table, so
+#                   such an engine is read only through quoted names
+_RULE_FOLD = {"lower": str.lower, "upper": str.upper, "exact": lambda t: t}
+
+
 def _canon(ident, dialect=None):
     """The identity the ENGINE would resolve this written identifier to."""
+    rule = getattr(dialect, "identifier_rule", None)
+    if rule is not None:
+        if ident.quoted:
+            return ident.text
+        fold = _RULE_FOLD.get(rule)
+        if fold is not None:
+            return fold(ident.text)
+        return ident.text if ident.text.lower() == ident.text.upper() else "\x00" + ident.text
     fold = _BARE_FOLD.get((dialect or "").lower())
     if fold is None:
         return ident.text.lower()               # case-insensitive engine (or unknown)
@@ -426,6 +446,22 @@ def _cte_legal(bindings, canon, at, dialect=None):
 
 # ── Public API ──────────────────────────────────────────────────────────
 
+class _FullNames:
+    """Connector.qualifiers() for a source whose tables are FULLY QUALIFIED —
+    a Databricks source spanning every catalog/schema its token can see lists
+    `catalog.schema.table`. There is no single namespace to pin, so instead
+    every reference must be written in full and is matched WHOLE against the
+    allowlist. Explicit (never inferred from dots in allowlist names: other
+    sources have dotted file-style names, where `sales.csv` written bare would
+    then read as schema `sales`, table `csv`)."""
+
+    def __repr__(self):
+        return "FULL_NAMES"
+
+
+FULL_NAMES = _FullNames()
+
+
 def _declared_qualifiers(qualifiers, dialect=None):
     """Connector.qualifiers() grouped BY ARITY: {n_parts: {canonical prefix}}.
 
@@ -528,7 +564,8 @@ def validate(sql, allowed_tables, qualifiers=None, dialect=None, allow_explain=F
     of the engine, not of the guard. None keeps the historical
     case-insensitive-everything reading, so blend and dashboards are unaffected.
     """
-    quals = _declared_qualifiers(qualifiers, dialect)
+    full_names = qualifiers is FULL_NAMES
+    quals = None if full_names else _declared_qualifiers(qualifiers, dialect)
     raw = (sql or "").strip().rstrip(";").strip()
     toks, cleaned = _tokens(raw)
     if not toks:
@@ -585,6 +622,22 @@ def validate(sql, allowed_tables, qualifiers=None, dialect=None, allow_explain=F
         name = _canon(parts[-1], dialect)
         qual_parts = [_canon(p, dialect) for p in parts[:-1]]
         written = ".".join(p.text for p in parts)
+        if full_names:
+            # A shorter name would resolve against whatever catalog/schema the
+            # session happens to be in, so only the whole name is matched.
+            if len(parts) > 1:
+                if any("." in p.text for p in parts):
+                    # `main`.`sales.orders` is schema main, table "sales.orders"
+                    # — joined it would collide with main.sales.orders.
+                    raise QueryRejected(f"Table '{written}' is not a name this source lists")
+                if ".".join(_canon(p, dialect) for p in parts) in allowed:
+                    continue
+                raise QueryRejected(
+                    f"Access to table '{written}' is not permitted for your role")
+            if _cte_legal(ctes, name, at, dialect):
+                continue
+            raise QueryRejected(
+                f"Name the table in full (catalog.schema.table), not '{written}'")
         if quals is not None and qual_parts:
             if not _qualifier_ok(qual_parts, quals):
                 raise QueryRejected(
@@ -604,6 +657,13 @@ def validate(sql, allowed_tables, qualifiers=None, dialect=None, allow_explain=F
         # binding launder an outer ref to a denied base table.
         if name in allowed or _cte_legal(ctes, name, at, dialect):
             continue
+        if not parts[-1].quoted and getattr(dialect, "identifier_rule", None) \
+                and _catalog_canon(parts[-1].text, dialect) in allowed:
+            # Allowed as stored, but this engine reads the unquoted spelling as
+            # another name (it was learned to fold case): say how to write it.
+            raise QueryRejected(
+                f"Write '{parts[-1].text}' in quotes, exactly as listed — unquoted, "
+                f"this engine reads it as a different name")
         raise QueryRejected(
             f"Access to table '{parts[-1].text}' is not permitted for your role")
     if not refs:
@@ -632,6 +692,37 @@ def enforce_limit(sql, max_rows=500):
         elif kind == "word" and depth == 0 and text.lower() == "limit":
             return cleaned                      # a LIMIT inside a CTE bounds nothing
     return f"{cleaned} LIMIT {max_rows}"
+
+
+# Words that may follow a table reference without being its alias.
+_NOT_ALIAS = _FROM_STOP | {"on", "using", "join", "inner", "left", "right", "full", "outer",
+                           "cross", "natural", "lateral", "tablesample", "pivot", "unpivot",
+                           "for", "select", "from", "with", "as"}
+
+
+def table_aliases(sql):
+    """[(table, alias)] for every FROM/JOIN target that is not a CTE, in the
+    order read — the table's last part AS WRITTEN, its alias or None. For
+    describing what an answer read (answer_uses.py), never for allowing it:
+    validate() is the check. Lexical; [] for empty or unreadable input."""
+    try:
+        toks, _ = _tokens((sql or "").strip().rstrip(";").strip())
+        ctes = _cte_bindings(toks)
+        out, n = [], len(toks)
+        for parts, at in _table_refs(toks):
+            if _cte_legal(ctes, _canon(parts[-1]), at):
+                continue
+            j = at + 2 * len(parts) - 1             # the token after `a.b.c`
+            if j < n and toks[j][0] == "word" and toks[j][1].lower() == "as":
+                j += 1
+            alias = None
+            if j < n and (toks[j][0] == "ident" or (
+                    toks[j][0] == "word" and toks[j][1].lower() not in _NOT_ALIAS)):
+                alias = toks[j][1]
+            out.append((parts[-1].text, alias))
+        return out
+    except QueryRejected:
+        return []
 
 
 def base_tables(sql):

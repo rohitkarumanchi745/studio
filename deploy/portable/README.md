@@ -133,6 +133,18 @@ existing password. Use the coordinated procedure below. Compose
 binds Studio to `127.0.0.1` by default. Set `STUDIO_BIND_ADDRESS=0.0.0.0` only
 behind an authenticated TLS reverse proxy or equivalent private ingress.
 
+To let builders select a registered GitHub repository and Confluence pages as
+pipeline planning references, add `GITHUB_TOKEN` to the private `.env` only for
+private repos, and set `STUDIO_CONFLUENCE_BASE_URL`,
+`STUDIO_CONFLUENCE_EMAIL`, `STUDIO_CONFLUENCE_API_TOKEN`, and
+`STUDIO_CONFLUENCE_SPACES` (comma-separated allowlist) to enable Confluence.
+Compose passes these to both Studio web and worker. An admin registers the
+exact GitHub repository URL in Governance; builders choose that repository and
+up to three allowed Confluence pages in Chat or Pipelines. Source text is
+untrusted, bounded planning context, never executable code. The resulting SQL
+still needs verification or Airflow approval; a prompt-supplied URL does not
+enlarge the configured allowlists.
+
 Render the final configuration before creating anything:
 
 ```sh
@@ -254,6 +266,82 @@ failed/invalid BitNet planning attempt is retried with the configured frontier
 model. The frontier `STUDIO_LLM` remains authoritative for new/out-of-scope
 work and fallback.
 
+### Train the complete prompt-to-pipeline policy
+
+Studio records five separate, versioned contracts for this policy: complete
+Airflow DAGs, multi-step agent graphs, recovery decisions, grounded aggregate
+answers, and dependent-agent prompts that include the real upstream results.
+Collection is opt-in. Keep the generated, stable `STUDIO_TENANT_ID`, then set
+`STUDIO_TRAJECTORY_TRAINING=user` to capture only the signed-in user's private
+examples. The runtime validates each target again before it becomes eligible;
+fallback previews, failed validation, ungrounded aggregates, and recovery
+decisions without an observed outcome are retained for audit but are not
+positive training examples.
+
+The optional Compose profile is a private training worker, not part of the
+request path. Configure a scope such as `user:<uuid>`, a verified evaluator as
+JSON argv in `STUDIO_TRAJECTORY_EVALUATOR_COMMAND`, and its immutable suite
+digest in `STUDIO_TRAJECTORY_EVAL_SUITE_SHA256`. Also set
+`STUDIO_TRAJECTORY_BASE_REVISION` to the full 40/64-hex commit of the trainable
+model and `STUDIO_TRAJECTORY_BASE_SHA256` to the SHA-256 of the exact base
+artifact used by the eventual policy serving engine. The checked-in image is
+useful
+for a dry run and contract validation on CPU; point
+`STUDIO_TRAJECTORY_TRAINER_IMAGE` at an operator-built CUDA image for practical
+fine-tuning. Then start only the opt-in profile:
+
+```sh
+docker compose --env-file deploy/portable/.env \
+  -f deploy/portable/compose.yaml \
+  --profile trajectory-training run --build --rm trajectory-trainer
+```
+
+The portable service deliberately runs one `--defer-publish` round and exits
+without consuming its pending batch. Re-run it only for another controlled
+round. Direct directory-LoRA publication is a separate deployment mode with an
+explicit trainer opt-in; these BitNet-oriented defaults do not enable it.
+The generated Compose environment explicitly permits the trainer's HTTP call to
+`studio-web` because that hop stays on the private Compose bridge. This sends an
+administrator credential over that bridge. On a shared or production network,
+use internal TLS/service-mesh encryption and set
+`STUDIO_TRAJECTORY_ALLOW_INSECURE_HTTP=0`.
+
+Training is cumulative and scope-isolated. Its encrypted source records stay
+in Studio PostgreSQL, while its replay, cursor, candidate adapter, and release
+metadata stay on the private `trajectory-training` volume. Candidate trees are
+forced to owner-only `0700`/`0600` modes before evaluation or publication. A
+successful training process still does not activate weights. Promotion requires an
+independent paired baseline/candidate report covering all five contracts and
+matching the dataset, base model, scope, and evaluation-suite identities.
+The web/worker registry and trainer receive the same model/revision/digest from
+the generated environment. A dedicated policy gateway must set
+`STUDIO_GATEWAY_BASE_MODEL_SHA256` to that same serving digest and expose
+supervisor state proving the running base bytes; vLLM or an unsupervised gateway
+is refused for this policy.
+
+Turning collection off is not a distributed erasure operation. This release
+does not coordinate deletion across PostgreSQL, every trainer volume, the
+registry, and operator-owned immutable artifact storage. Keep the feature off
+where an automated per-user deletion SLA is required, or supply and audit that
+retention/revocation procedure outside Studio before enrollment.
+
+PEFT output also cannot be mounted directly by `bitnet.cpp`. The CPU-serving
+release path remains deliberately manual: convert the evaluated adapter to its
+supported artifact form, evaluate that exact artifact again, upload it under
+an immutable URI, publish its digest and provenance, mount and attest it in a
+separate adapter-aware policy gateway, and only then acknowledge the release
+so the trainer advances its cursor. `STUDIO_POLICY_LLM_BASE_URL` and
+`STUDIO_POLICY_LLM_API_KEY` describe that isolated release wire; the portable
+runtime does not automatically send prompts or evidence to it. Do not reuse the
+ordinary SQL/tool endpoint unless it enforces the trajectory adapter's kind and
+exact user scope.
+
+The learned recovery contract is an offline evaluation artifact only. Agent
+Lightning remains the live failure/reward loop and Studio retains authority
+over retry limits, approvals, permissions, and child-run creation. Aggregator
+and dependent-agent evidence also stays on the existing governed runtime path;
+a newly trained adapter never silently gains prompt or execution authority.
+
 ## Kubernetes production
 
 The files under `deploy/portable/kubernetes/` deploy Studio web/worker, the
@@ -343,6 +431,30 @@ and [DAG filesystem options](https://airflow.apache.org/docs/helm-chart/stable/m
 Do not deploy a second Lightning server/controller replica as an availability
 shortcut: Agent Lightning 1.0.1 uses a process-local store, and Studio's wrapper
 deliberately rejects a second writer to prevent split-brain history.
+
+## Deployment acceptance gates
+
+Studio's prompt-to-new-DAG path (plan → approve → publish → run) is accepted
+per deployment, not claimed by the code. The repository proves the planner,
+compiler and approval chain against fakes; it cannot prove a given cluster's
+storage and Airflow. Until a deployment passes both gates below, treat it as
+able to trigger already-deployed DAGs only, and say so to its users. Record the
+date, environment and outcome of each pass, and repeat both after changing the
+DAG storage, the Airflow version, or either warehouse identity.
+
+1. **One shared DAG filesystem.** On the real storage — the `ReadWriteMany`
+   volume in a multi-node cluster, not a single-host bind mount — the Studio
+   worker can write `/opt/airflow/dags` and the scheduler and DAG processor read
+   the same files. The `test -w` / `test -r .studio-airflow-shared-v1` checks
+   below must pass in every replica that mounts it.
+2. **A real prompt reaches a terminal run.** From Studio chat, ask for an
+   Airflow pipeline over the deployment's own warehouse (not the disposable
+   `warehouse` service), approve it as an administrator, and confirm all of:
+   the DAG registers in Airflow import-clean and unpaused within the 900-second
+   publication window; its run reaches a terminal state that Studio's Jobs
+   screen reports (a failure must surface there with its task, not hang); and a
+   successful run's output lands in `STUDIO_AIRFLOW_OUTPUT_SCHEMA` under the
+   writer identity, not the reader.
 
 ## Readiness and smoke tests
 

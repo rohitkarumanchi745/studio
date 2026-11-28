@@ -21,10 +21,10 @@ const bundle = await build({
   plugins: [{
     name: "stub-chat-children",
     setup(bundler) {
-      bundler.onResolve({filter: /^\.\/(Canvas|ChartView|SqlLab|ChatPipeline|ChatWorkflow|ChatPlatformRun)$/},
+      bundler.onResolve({filter: /^\.\/(Canvas|ChartView|SqlLab|ChatWorkflow|ChatPlatformRun)$/},
         ({path: specifier}) => ({path: specifier, namespace: "chat-child"}));
       bundler.onLoad({filter: /.*/, namespace: "chat-child"}, () => ({
-        contents: "export default function Stub() { return null; } export function PlatformComposer() { return null; }",
+        contents: "export default function Stub() { return null; } export function PlatformComposer() { return null; } export function chartImage() { return null; }",
         loader: "jsx",
       }));
     },
@@ -233,7 +233,7 @@ test("a failed task poll keeps recorded steps in an expandable panel above the e
     return [];
   }, async ({requests, timers}) => {
     const chat = chatHarness({conversationId: "conv-live", onConversationCreated() {}});
-    const input = findElement(chat.render().tree, (element) => element.type === "input" && element.props.className === "pill-input");
+    const input = findElement(chat.render().tree, (element) => element.type === "textarea" && element.props.className === "pill-input");
     input.props.onChange({target: {value: "Show sales"}});
     const form = findElement(chat.render().tree, (element) => element.type === "form" && element.props.className === "composer chat-composer");
     await form.props.onSubmit({preventDefault() {}});

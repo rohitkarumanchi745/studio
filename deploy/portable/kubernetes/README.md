@@ -102,6 +102,17 @@ disabled as well; startup alone registers the fixed recovery endpoint.
 The default resources are starting points, not capacity promises. Measure
 warehouse query concurrency, DAG parse latency and model latency before scaling.
 
+For optional GitHub/Confluence-backed pipeline planning, put a read-only
+`GITHUB_TOKEN` (private repos only), `STUDIO_CONFLUENCE_EMAIL`, and
+`STUDIO_CONFLUENCE_API_TOKEN` in `studio-app-secrets`. Set the fixed Atlassian
+Cloud `STUDIO_CONFLUENCE_BASE_URL` and comma-separated allowlist
+`STUDIO_CONFLUENCE_SPACES` in `studio-runtime-config`. Both Studio web and
+worker load those same objects. An admin registers the exact GitHub repository
+in Governance; a builder selects it and up to three allowed Confluence pages
+in Chat or Pipelines. These are bounded, untrusted planning references, not
+code to run; SQL verification and Airflow approval remain mandatory. Keep the
+Confluence service account limited to spaces all permitted builders may read.
+
 ## 1. Build and publish immutable images
 
 From the repository root:
@@ -252,6 +263,55 @@ this bundle:
 ```sh
 kubectl apply -f /path/to/your/private/studio-ingress.yaml
 ```
+
+### Optional whole-trajectory trainer
+
+`trajectory-trainer.example.yaml` is intentionally excluded from the base
+Kustomization and defines a suspended one-shot Job. It is a template for a separately
+permissioned training workload, not an always-on runtime component. Before
+using it:
+
+1. enable private capture deliberately by patching
+   `STUDIO_TRAJECTORY_TRAINING=user` while keeping `STUDIO_TENANT_ID` stable;
+2. build and pin a CUDA-capable variant of `scripts/Dockerfile.trainer` rather
+   than scheduling the example CPU image for a real fine-tune;
+3. set one `user:<uuid>` scope, a credential for a dedicated verified Studio
+   administrator, an immutable adapter destination, and the JSON-argv
+   evaluator plus its suite SHA-256. Pin `STUDIO_TRAJECTORY_BASE_REVISION` to
+   the trainable model's full 40/64-hex commit and
+   `STUDIO_TRAJECTORY_BASE_SHA256` to the exact policy-serving base bytes in
+   both the runtime and trainer ConfigMaps;
+4. provision encrypted `ReadWriteOnce` storage and restrict network egress to
+   Studio, the model/artifact registries, and the evaluator's required private
+   services; and
+5. apply a private copy of the example, then unsuspend the Job only for the
+   controlled training run. Delete and recreate it for a later round; do not
+   turn deferred BitNet training into an unattended restart loop.
+
+The example explicitly permits HTTP to the cluster-internal `studio-web`
+Service. That carries the dedicated administrator credential on the private
+cluster network. Prefer a service mesh or internal TLS origin and set
+`STUDIO_TRAJECTORY_ALLOW_INSECURE_HTTP=0` for a production credential.
+
+The job consumes validated examples for all five contracts and refuses to
+publish a partial policy. A candidate is promotable only after the server
+recomputes the paired baseline/candidate gates and binds the result to the
+scope, dataset digest, exact training model/revision, serving-base SHA-256,
+artifact SHA-256, and evaluator suite. The dedicated policy gateway must use
+that same serving digest and supervisor-verified model state; unattestable
+vLLM/standalone policy serving is rejected. PEFT
+to GGUF conversion is not automated: evaluate and publish the final serving
+artifact, make the scoped `trajectory_policy` release active, mount and attest
+it in an external policy gateway, and acknowledge that exact release before
+the cursor advances.
+
+The manifests do not bundle that policy gateway because its engine and adapter
+format are deployment-specific. `STUDIO_POLICY_LLM_BASE_URL` and
+`STUDIO_POLICY_LLM_API_KEY` can describe its isolated, exact-scope release wire,
+but this runtime does not automatically send prompts or upstream evidence to
+it. Studio continues to use the governed frontier/Agent Lightning paths;
+trained recovery output is offline-only and the live controller and supervisor
+keep retry authority.
 
 ## 5. Prove the live chain
 

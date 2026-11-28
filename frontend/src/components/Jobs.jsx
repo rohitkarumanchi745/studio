@@ -1,11 +1,12 @@
 // Supervised jobs. Agents submit scripts / Spark jobs / platform runs
-// (Airflow, Databricks Jobs, dbt Cloud, K8s Spark) against real environments;
+// (Airflow, Databricks Jobs, dbt Cloud, K8s Spark, Ray Jobs) against real environments;
 // a supervisor agent reviews each one (read-only auto-approves, writes and
 // jobs need a human). Repeated failures escalate — an admin approves a retry
 // or rejects. Admins are the human in the loop. Platform runs expose a live
 // panel (status / metrics / logs / quality checks) via GET /jobs/{id}/live.
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../api";
+import { ago, jobSummary } from "./jobText";
 import PipelineRecovery, { recoveryBlocksJobDecision, recoveryIsActive } from "./PipelineRecovery";
 
 const STATUS_LABEL = {
@@ -43,6 +44,8 @@ const PAYLOAD_PLACEHOLDER = {
     '{"job_id": 123, "cause": "why"}\n(job_id falls back to DBT_CLOUD_JOB_ID; extra keys like steps_override pass through)',
   k8s_spark:
     '{"main_file": "local:///opt/jobs/etl.py", "type": "Python", "image": "spark:3.5.0", "arguments": []}\n(shorthand — or paste a full SparkApplication manifest)',
+  ray:
+    '{"entrypoint": "python etl.py --day 2026-11-12", "runtime_env": {"working_dir": "https://…/job.zip", "pip": ["pandas"]}}\n(the Jobs API body — or {"script": "<python source>", "args": []}, packaged and run on the cluster as python main.py)',
 };
 
 // Live status panel for a platform run. Polls every ~5s while the run is
@@ -329,6 +332,14 @@ export default function Jobs({ onClose }) {
                     <span className="meta">{j.attempts}/{j.max_retries + 1} attempts</span>
                   )}
                   {recoveryIsActive(j.recovery) && <span className="meta">agent recovery: {j.recovery.state.replaceAll("_", " ")}</span>}
+                </div>
+                {/* What ran, by whom, when — without opening the row. */}
+                <div className="job-summary">
+                  {jobSummary(j) && <code className="job-what">{jobSummary(j)}</code>}
+                  <span className="meta">
+                    {[j.requester_email, ago(j.created_at)].filter(Boolean).join(" · ")}
+                    {" · "}{open === j.id ? "▾ hide details" : "▸ details"}
+                  </span>
                 </div>
                 {canApprove && !recoveryBlocksJobDecision(j.recovery, j.id) && (j.status === "awaiting_approval" || j.status === "escalated") && (
                   <div className="query-actions" onClick={(e) => e.stopPropagation()}>

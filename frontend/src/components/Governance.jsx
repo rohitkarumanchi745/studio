@@ -3,7 +3,115 @@
 // before applying; applying hot-reloads with no redeploy. Clearing reverts to
 // Studio's built-in RBAC.
 import { Fragment, useEffect, useState } from "react";
-import { api } from "../api";
+import { api, getToken } from "../api";
+import { PlanningContextPicker, usePlanningCatalog } from "./planningContext";
+
+// Chat result-row retention (retention.py): what the scheduled pass removes,
+// and — before the first purge of existing history — the notice, a download of
+// exactly those rows, and the choice to start now or postpone.
+export function Retention() {
+  const [st, setSt] = useState(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState("");
+
+  useEffect(() => {
+    api("/admin/retention").then(setSt).catch((e) => setErr(e.message));
+  }, []);
+
+  const when = (ts) => (ts ? new Date(ts * 1000).toLocaleString() : "—");
+
+  async function act(path, body) {
+    setErr("");
+    setBusy(path);
+    try {
+      setSt(await api(`/admin/retention/${path}`, { method: "POST", body: JSON.stringify(body || {}) }));
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function download() {
+    setErr("");
+    setBusy("backup");
+    try {
+      const res = await fetch("/api/admin/retention/backup",
+                              { headers: { Authorization: `Bearer ${getToken()}` } });
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `download failed (${res.status})`);
+      const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") || "")?.[1]
+        || "studio-result-rows.jsonl";
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  if (!st && !err) return null;
+  return (
+    <div className="mcp-block retention">
+      <div className="canvas-title" style={{ fontSize: 15 }}>Data retention — chat result rows</div>
+      {err && <div className="error">{err}</div>}
+      {st && !st.enabled && (
+        <div className="meta">
+          Off — result rows are kept forever. Set STUDIO_MESSAGE_ROWS_RETENTION_DAYS to start;
+          the first removal of existing history is announced here before it happens.
+        </div>
+      )}
+      {st?.enabled && (
+        <div className="meta">
+          Rows older than {st.days} days are removed by a scheduled pass every{" "}
+          {Math.max(1, Math.round(st.tick_seconds / 60))} min. Answer text, SQL and chart settings stay.
+        </div>
+      )}
+      {st?.first_purge_pending && (
+        <div className="retention-notice" role="status">
+          <div>
+            <b>Result rows of {st.eligible} {st.eligible === 1 ? "answer" : "answers"}</b>{" "}
+            (oldest from {when(st.oldest_eligible_at)}) will be removed{" "}
+            {st.first_purge_at ? `on ${when(st.first_purge_at)}` : "once the notice period starts on the next pass"}.
+            {st.acknowledged_by
+              ? ` Backup confirmed by ${st.acknowledged_by}: removal starts on the next pass.`
+              : " Back them up first."}
+          </div>
+          <div className="gov-actions">
+            <button className="chip" onClick={download} disabled={busy === "backup"}>
+              {busy === "backup" ? "preparing…" : "⇩ download these rows"}
+            </button>
+            {!st.acknowledged_by && (
+              <button className="chip" onClick={() => act("acknowledge")} disabled={busy === "acknowledge"}>
+                ✓ backup taken — start now
+              </button>
+            )}
+            <button className="chip" onClick={() => act("postpone", { days: 7 })} disabled={busy === "postpone"}>
+              ⏸ postpone 7 days
+            </button>
+          </div>
+        </div>
+      )}
+      {st?.runs?.length > 0 && (
+        <table className="retention-runs">
+          <thead><tr><th>pass</th><th>status</th><th>eligible</th><th>removed</th><th /></tr></thead>
+          <tbody>
+            {st.runs.slice(0, 5).map((r) => (
+              <tr key={r.started_at} className={r.status === "failed" ? "bad" : ""}>
+                <td>{when(r.started_at)}</td><td>{r.status.replace(/_/g, " ")}</td>
+                <td>{r.eligible ?? "—"}</td><td>{r.purged ?? "—"}</td><td>{r.error || ""}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
 
 function McpServers() {
   const [servers, setServers] = useState([]);
@@ -98,7 +206,7 @@ function McpServers() {
 
 function GithubRepos() {
   const [repos, setRepos] = useState([]);
-  const [form, setForm] = useState({ name: "", url: "", description: "" });
+  const [form, setForm] = useState({ name: "", url: "", description: "", default_branch: "main" });
   const [err, setErr] = useState("");
 
   const load = () =>
@@ -119,9 +227,10 @@ function GithubRepos() {
           name: form.name.trim(),
           url: form.url.trim(),
           description: form.description.trim() || undefined,
+          default_branch: form.default_branch.trim() || "main",
         }),
       });
-      setForm({ name: "", url: "", description: "" });
+      setForm({ name: "", url: "", description: "", default_branch: "main" });
       load();
     } catch (e) {
       setErr(e.message);
@@ -137,9 +246,9 @@ function GithubRepos() {
     <div className="mcp-block">
       <div className="canvas-title" style={{ fontSize: 15 }}>GitHub repositories</div>
       <div className="meta">
-        Register the repos where your scripts live. When someone builds a pipeline,
-        the agent picks the repo whose scripts best fit the prompt and pulls them in
-        as context. (Set a GITHUB_TOKEN env var to read private repos.)
+        Register repositories that analysts may select when building a pipeline
+        in Chat or Pipelines. Studio reads bounded pipeline-file context; it does
+        not execute repository code. Set a server-side GITHUB_TOKEN for private repos.
       </div>
       {err && <div className="error">{err}</div>}
       <div className="job-form-row" style={{ marginTop: 8 }}>
@@ -149,6 +258,8 @@ function GithubRepos() {
           value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} />
         <input className="sqllab-prompt" style={{ flex: 1 }} placeholder="what it does (keywords help matching)"
           value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} />
+        <input className="sqllab-prompt" style={{ maxWidth: 120 }} placeholder="default branch"
+          value={form.default_branch} onChange={(e) => setForm({ ...form, default_branch: e.target.value })} />
         <button className="chip chip-on" onClick={add}
           disabled={!form.name.trim() || !form.url.includes("github.com")}>＋ register</button>
       </div>
@@ -156,8 +267,9 @@ function GithubRepos() {
         {repos.map((r) => (
           <div key={r.name} className="share-row">
             <div>
-              <div>{r.name}</div>
+              <div>{r.name} <span className="query-tag">{r.default_branch || "main"}</span></div>
               <div className="meta">{r.url}{r.description ? ` — ${r.description}` : ""}</div>
+              <div className="meta">Repository ID: {r.id}</div>
             </div>
             <button className="chip" onClick={() => remove(r.name)}>remove</button>
           </div>
@@ -168,7 +280,27 @@ function GithubRepos() {
   );
 }
 
-// Order here is the display order of the groups below.
+function PlanningSourcesPreview() {
+  const catalog = usePlanningCatalog();
+  const [repositoryId, setRepositoryId] = useState("");
+  const [confluencePageIds, setConfluencePageIds] = useState([]);
+  return (
+    <div className="mcp-block">
+      <div className="canvas-title" style={{ fontSize: 15 }}>Pipeline planning sources</div>
+      <div className="meta">
+        Preview the repositories and Confluence pages builders can select. This does
+        not set a default or authorize a run; selections are made per draft in Chat
+        or Pipelines.
+      </div>
+      <PlanningContextPicker {...catalog} preview repositoryId={repositoryId}
+        confluencePageIds={confluencePageIds} onRepositoryChange={setRepositoryId}
+        onConfluenceChange={setConfluencePageIds} />
+    </div>
+  );
+}
+
+// The built-in stores, in display order; the server adds the stores connected
+// on the Integrations screen (`kinds`: source name → s3 / azure_blob / gcs).
 const STORE_SOURCES = ["s3", "azure_blob", "gcs"];
 const URI_HINT = {
   s3: "s3://bucket/prefix/*.parquet",
@@ -176,15 +308,29 @@ const URI_HINT = {
   gcs: "gs://bucket/prefix/*.parquet",
 };
 
+/** Every store source, built-ins first: [[name, kind]]. */
+export function storeSources(kinds) {
+  const all = { ...Object.fromEntries(STORE_SOURCES.map((s) => [s, s])), ...(kinds || {}) };
+  return Object.entries(all).sort(([a], [b]) =>
+    (STORE_SOURCES.includes(b) - STORE_SOURCES.includes(a))
+    || (STORE_SOURCES.indexOf(a) - STORE_SOURCES.indexOf(b)) || a.localeCompare(b));
+}
+
 function ObjectStores() {
   const [datasets, setDatasets] = useState([]);
+  const [kinds, setKinds] = useState({});
   const [form, setForm] = useState({ source: "s3", name: "", uri: "", format: "parquet" });
   const [err, setErr] = useState("");
 
   const load = () =>
     api("/settings/objectstore")
-      .then((d) => setDatasets(d.datasets || []))
+      .then((d) => {
+        setDatasets(d.datasets || []);
+        setKinds(d.kinds || {});
+      })
       .catch((e) => setErr(e.message));
+  const sources = storeSources(kinds);
+  const hint = (s) => URI_HINT[kinds[s] || s];
 
   useEffect(() => {
     load();
@@ -210,7 +356,8 @@ function ObjectStores() {
   }
 
   async function remove(source, name) {
-    await api(`/settings/objectstore/${source}/${name}`, { method: "DELETE" });
+    await api(`/settings/objectstore/${encodeURIComponent(source)}/${encodeURIComponent(name)}`,
+              { method: "DELETE" });
     load();
   }
 
@@ -226,13 +373,13 @@ function ObjectStores() {
       {err && <div className="error">{err}</div>}
       <div className="job-form-row" style={{ marginTop: 8 }}>
         <select value={form.source} onChange={(e) => setForm({ ...form, source: e.target.value })}>
-          {STORE_SOURCES.map((s) => (
-            <option key={s} value={s}>{s}</option>
+          {sources.map(([s, kind]) => (
+            <option key={s} value={s}>{s === kind ? s : `${s} (${kind})`}</option>
           ))}
         </select>
         <input className="sqllab-prompt" style={{ maxWidth: 150 }} placeholder="name (the table agents see)"
           value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
-        <input className="sqllab-prompt" style={{ flex: 1 }} placeholder={URI_HINT[form.source]}
+        <input className="sqllab-prompt" style={{ flex: 1 }} placeholder={hint(form.source)}
           value={form.uri} onChange={(e) => setForm({ ...form, uri: e.target.value })} />
         <select value={form.format} onChange={(e) => setForm({ ...form, format: e.target.value })}>
           <option value="parquet">parquet</option>
@@ -243,12 +390,12 @@ function ObjectStores() {
           disabled={!form.name.trim() || !form.uri.trim()}>＋ register</button>
       </div>
       <div className="share-list">
-        {STORE_SOURCES.map((s) => {
+        {sources.map(([s]) => {
           const rows = datasets.filter((d) => d.source === s);
           if (rows.length === 0) return null;
           return (
             <Fragment key={s}>
-              <div className="meta">{s} — {URI_HINT[s]}</div>
+              <div className="meta">{s} — {hint(s)}</div>
               {rows.map((d) => (
                 <div key={`${d.source}/${d.name}`} className="share-row">
                   <div>
@@ -426,8 +573,10 @@ export default function Governance({ onClose }) {
         placeholder="Load the template to start from your current setup, or paste a governance document…"
       />
 
+      <Retention />
       <McpServers />
       <GithubRepos />
+      <PlanningSourcesPreview />
       <ObjectStores />
     </section>
   );

@@ -180,8 +180,11 @@ class BigQueryConnector(Connector):
         reason list_tables() avoids INFORMATION_SCHEMA. Dataset ids are
         case-sensitive and are returned exactly as BigQuery spells them, which
         is what qualifiers() will later have to match."""
-        project = self._project()
         c = self._client()
+        # An inline service-account key or ADC can establish the project even
+        # before the form has one selected.  Return the client's resolved
+        # project so picking this dataset also fills the required project field.
+        project = self._project() or str(getattr(c, "project", "") or "")
         return [{"database": project, "schema": d.dataset_id}
                 for d in sorted(c.list_datasets(project=project or None),
                                 key=lambda d: d.dataset_id)]

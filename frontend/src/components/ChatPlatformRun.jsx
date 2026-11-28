@@ -6,8 +6,13 @@ const EXAMPLES = {
   databricks_jobs: '{"job_id":123,"job_parameters":{}}',
   dbt_cloud: '{"job_id":123,"cause":"Requested in Studio chat"}',
   k8s_spark: '{"main_file":"local:///opt/jobs/etl.py","image":"your-spark-image","arguments":[]}',
+  ray: '{"entrypoint":"python etl.py","runtime_env":{"working_dir":"https://…/job.zip"}}',
 };
 const TERMINAL = new Set(["succeeded", "failed", "canceled", "cancelled", "rejected", "escalated"]);
+// Where a queued Spark job runs (its payload's cluster; none named is the
+// server's own). A card still waiting for input says what is missing instead.
+export const CLUSTER_LABEL = { aks: "Azure Kubernetes Service", gke: "Google Kubernetes Engine",
+                               local: "Local Kubernetes", default: "the server's Kubernetes" };
 
 function externalUrl(value) {
   try {
@@ -16,8 +21,14 @@ function externalUrl(value) {
   } catch { return null; }
 }
 
+/** "A, B and C". */
+const listOf = (names) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0] || "");
+
+/** Compact by design: it opens under the composer, so every line it takes
+ *  pushes the conversation up. With nothing connected it is one sentence. */
 export function PlatformComposer({ busy, onSubmit, onClose }) {
   const [platforms, setPlatforms] = useState([]);
+  const [loaded, setLoaded] = useState(false);
   const [target, setTarget] = useState("airflow");
   const [payload, setPayload] = useState("");
   const [error, setError] = useState("");
@@ -28,10 +39,12 @@ export function PlatformComposer({ busy, onSubmit, onClose }) {
       const options = Array.isArray(value) ? value : value.platforms || [];
       setPlatforms(options);
       setTarget((options.find((p) => p.configured) || options[0])?.name || "airflow");
+      setLoaded(true);
     }).catch((e) => { if (active) setError(e.message); });
     return () => { active = false; };
   }, []);
   const selected = platforms.find((p) => p.name === target);
+  const connected = platforms.filter((p) => p.configured);
   function submit() {
     try {
       const body = JSON.parse(payload);
@@ -42,17 +55,34 @@ export function PlatformComposer({ busy, onSubmit, onClose }) {
     } catch (e) { setError(e.message); }
   }
   return (
-    <section className="chat-pipeline" aria-label="Submit a platform job">
+    <section className="chat-pipeline chat-platform-panel" aria-label="Submit a platform job">
       <div className="chat-pipeline-heading"><strong>Run on a platform</strong><button type="button" className="chip" onClick={onClose}>Close</button></div>
-      <p className="meta">Choose an existing DAG or job, or provide a platform job definition. An administrator approves it before execution.</p>
-      <select aria-label="Execution platform" value={target} disabled={busy} onChange={(e) => { setTarget(e.target.value); setPayload(""); }}>
-        {platforms.map((p) => <option key={p.name} value={p.name}>{p.label || p.name}{p.configured ? "" : " (not configured)"}</option>)}
-      </select>
-      {selected && !selected.configured && <p className="error">Configure this platform's credentials on the server before submitting a job.</p>}
-      <textarea className="chat-platform-payload" aria-label="Platform job parameters" rows={4} value={payload}
-        placeholder={EXAMPLES[target]} disabled={busy} onChange={(e) => setPayload(e.target.value)} />
+      {loaded && !connected.length ? (
+        <p className="meta chat-platform-none">
+          No platform is connected yet — an administrator connects {listOf(platforms.map((p) => p.label || p.name))} on
+          the server. Then ask here, or just in the chat: “kick off the daily sales pipeline on Airflow”.
+        </p>
+      ) : (
+        <>
+          <div className="chat-platform-row">
+            <select aria-label="Execution platform" value={target} disabled={busy}
+                    onChange={(e) => { setTarget(e.target.value); setPayload(""); }}>
+              {platforms.map((p) => (
+                <option key={p.name} value={p.name} disabled={!p.configured}>
+                  {p.label || p.name}{p.configured ? "" : " — not connected"}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="primary chat-platform-submit"
+                    disabled={busy || !selected?.configured || !payload.trim()} onClick={submit}>Submit for approval</button>
+          </div>
+          <textarea className="chat-platform-payload" aria-label="Platform job parameters" rows={2} value={payload}
+            placeholder={EXAMPLES[target]} disabled={busy} onChange={(e) => setPayload(e.target.value)} />
+          <p className="meta chat-platform-hint">The DAG or job and its parameters, as JSON — an administrator approves
+            every run. Or just ask in the chat: “kick off the daily sales pipeline on Airflow”.</p>
+        </>
+      )}
       {error && <p className="error">{error}</p>}
-      <button type="button" className="primary" disabled={busy || !selected?.configured || !payload.trim()} onClick={submit}>Submit for approval</button>
     </section>
   );
 }
@@ -103,9 +133,23 @@ export default function ChatPlatformRun({ artifact, busy, messageId, onAction })
         <strong>{artifact.label || artifact.target || "Platform job"}</strong>
         <span className="chat-pipeline-status" role="status">{state.replaceAll("_", " ")}</span>
       </div>
+      {artifact.target === "k8s_spark" && artifact.job_id && CLUSTER_LABEL[artifact.payload?.cluster] && (
+        <p className="meta chat-platform-cluster">Runs on {CLUSTER_LABEL[artifact.payload.cluster]}</p>
+      )}
       {state === "awaiting_approval" && <p className="meta">The job has not started. An administrator must approve it in <a href="/jobs">Jobs</a>.</p>}
       {["queued", "running"].includes(state) && <p className="meta">The platform has not reported completion yet.</p>}
       {artifact.missing?.length > 0 && <ul>{artifact.missing.map((item, i) => <li key={i}>{String(item)}</li>)}</ul>}
+      {state === "needs_input" && artifact.choices?.length > 0 && messageId && (
+        <div className="chat-platform-choices" role="group" aria-label="Pick the DAG">
+          {artifact.choices.map((dag) => (
+            <button key={dag} type="button" className="chip" disabled={busy}
+                    onClick={() => onAction("submit", { payload: { ...(artifact.payload || {}), dag_id: dag },
+                                                        text: `Run Airflow DAG ${dag}` })}>
+              {dag}
+            </button>
+          ))}
+        </div>
+      )}
       {artifact.job?.supervisor_reasons?.length > 0 && <ul>{artifact.job.supervisor_reasons.map((item, i) => <li key={i}>{item}</li>)}</ul>}
       <details><summary>Job parameters</summary><pre className="query-sql">{JSON.stringify(artifact.payload || {}, null, 2)}</pre></details>
       {(live?.detail || artifact.job?.last_error) && <p className="error">{live?.detail || artifact.job.last_error}</p>}

@@ -18,7 +18,7 @@ from . import gateway, governance, rbac, skills, suggest
 from .auth import current_user
 from .connectors import all_sources
 # match_tables (prompt → ranked tables) lives in matching.py, a leaf module, so
-# chat / pipelines can rank without importing this router. Re-exported for one
+# chat can rank without importing this router. Re-exported for one
 # release so `from .catalog import match_tables` keeps working.
 from .matching import match_tables  # noqa: F401
 from .queryguard import QueryRejected
@@ -42,12 +42,8 @@ def _table_name_or_400(table):
 
 
 def _governed_schema(source, table, cols):
-    """Schema metadata minus governance's denied columns. Masked columns stay:
-    their values are masked at result time, and the column is not a secret."""
-    deny = governance.column_rules(source, table)["deny"]
-    if not deny:
-        return cols
-    return [c for c in cols if str(c.get("name", "")).lower() not in deny]
+    """Schema metadata minus governance's denied columns (governance.governed_schema)."""
+    return governance.governed_schema(source, table, cols)
 
 
 def _read_rows(user, source, sql, purpose, table, max_rows):
@@ -68,10 +64,18 @@ def _read_rows(user, source, sql, purpose, table, max_rows):
 @router.get("/sources")
 def sources(user=Depends(current_user)):
     allowed = rbac.allowed_sources(user["role"])
-    return [
-        {**s, "allowed": s["name"] in allowed}
-        for s in all_sources()
-    ]
+    out = []
+    for source in all_sources():
+        can_access = source["name"] in allowed
+        public = {**source, "allowed": can_access}
+        if not can_access:
+            # Source identity/status is intentionally visible so the picker can
+            # render a disabled "no access" option.  Its database/schema is
+            # catalog metadata, however, and follows the same permission gate
+            # as tables, schemas and samples below.
+            public.pop("namespace", None)
+        out.append(public)
+    return out
 
 
 @router.get("/sources/{source}/tables")

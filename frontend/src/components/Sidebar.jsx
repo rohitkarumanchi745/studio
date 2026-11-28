@@ -3,12 +3,15 @@ import { api, clearSession, getUser } from "../api";
 import KeySettings from "./KeySettings";
 import DataConnections from "./DataConnections";
 import ShareDialog from "./ShareDialog";
+import AlertsBell, { useAutopilotAlerts } from "./AlertsBell";
+
+/** What Studio is, in a line, under its name at the top of the sidebar. */
+export const TAGLINE = "Your AI data chief";
 
 export default function Sidebar({
   conversations, activeId, onSelect, onNew, onDelete, onActivity, onCollapse,
-  onDashboards, onRename, onRefresh, onKeysChanged, onQueries, onPipelines, onGovernance, onSemantic, onJobs, onPyBuild,
-  onSessions, onAgents, onFlow, onSkills, onMemory, onLearnedRules, onAutopilot, onToolBuilder,
-  onKag, onRedTeam,
+  onDashboards, onRename, onRefresh, onKeysChanged, onQueries, onVisuals, onGovernance, onSemantic, onJobs, onPyBuild,
+  onSessions, onAgents, onSkills, onMemory, onLearnedRules, onAutopilot, onToolBuilder, onKag, onRedTeam,
 }) {
   const user = getUser();
   const [menu, setMenu] = useState(null);     // {id, title, x, y, canEdit, owned, folderId}
@@ -17,6 +20,7 @@ export default function Sidebar({
   const [sharing, setSharing] = useState(null);   // {id, title}
   const [keysOpen, setKeysOpen] = useState(false);
   const [dataConnOpen, setDataConnOpen] = useState(false);
+  const unreadAlerts = useAutopilotAlerts();
   const inputRef = useRef(null);
 
   // Folders: personal chat organization. Collapse state is per-device.
@@ -222,6 +226,15 @@ export default function Sidebar({
 
   return (
     <aside className="sidebar">
+      {/* The app's name and what it is, above the chats — the same ◆ badge
+          its answers carry. */}
+      <div className="sidebar-brand">
+        <span className="assistant-avatar sidebar-brand-mark" aria-hidden="true">◆</span>
+        <span className="sidebar-brand-text">
+          <span className="sidebar-brand-name">Studio</span>
+          <span className="sidebar-brand-tagline">{TAGLINE}</span>
+        </span>
+      </div>
       <div className="sidebar-top">
         <button className="new-chat" onClick={onNew}>
           + New chat
@@ -430,6 +443,7 @@ export default function Sidebar({
       )}
 
       <div className="sidebar-footer">
+        <AlertsBell count={unreadAlerts} onOpen={onAutopilot} />
         <button className="tools-toggle" onClick={toggleTools}>
           {toolsOpen ? "▾" : "▸"} Tools & settings
         </button>
@@ -441,12 +455,11 @@ export default function Sidebar({
         <button className="logout" onClick={onQueries} style={{ marginBottom: 8 }}>
           ⌗ Saved SQL
         </button>
-        <button className="logout" onClick={onPipelines} style={{ marginBottom: 8 }}>
-          ⑃ Pipelines
-        </button>
-        <button className="logout" onClick={onFlow} style={{ marginBottom: 8 }}>
-          ⇉ Pipeline flow
-        </button>
+        {onVisuals && (
+          <button className="logout" onClick={onVisuals} style={{ marginBottom: 8 }}>
+            ✨ Visuals — D3 & artifacts
+          </button>
+        )}
         <button className="logout" onClick={onJobs} style={{ marginBottom: 8 }}>
           ⚙ Jobs
         </button>
@@ -460,7 +473,7 @@ export default function Sidebar({
           ▤ Knowledge (KAG)
         </button>
         <button className="logout" onClick={() => setDataConnOpen(true)} style={{ marginBottom: 8 }}>
-          ⧉ Data connections
+          ⧉ Integrations
         </button>
         <button className="logout" onClick={onSessions} style={{ marginBottom: 8 }}>
           ⟳ Sessions
@@ -475,6 +488,7 @@ export default function Sidebar({
         )}
         <button className="logout" onClick={onAutopilot} style={{ marginBottom: 8 }}>
           ✦ Autopilot
+          {unreadAlerts > 0 && <span className="ap-badge">{unreadAlerts}</span>}
         </button>
         <button className="logout" onClick={onSkills} style={{ marginBottom: 8 }}>
           ▤ Skill files

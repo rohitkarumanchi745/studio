@@ -685,6 +685,8 @@ def _buffer_candidate(row):
     """
     if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]:
         raise SystemExit("[trainer] rollout stream returned a row without a stable id; cursor did not advance")
+    if not _globally_trainable(row):
+        return False
     prompt = row.get("prompt")
     reward = row.get("reward")
     if not isinstance(prompt, str) or not prompt.strip() or not isinstance(reward, (int, float)) \
@@ -693,6 +695,33 @@ def _buffer_candidate(row):
     if (row.get("mode") or "").startswith(("fallback", "error")):
         return False
     return _completion_for(row.get("action")) is not None
+
+
+def _globally_trainable(row):
+    """Fail closed for row-conditioned graph traces, including old replays.
+
+    Current Studio streams omit these rows and carry an explicit eligibility
+    bit. The structural and marker checks clean pending/replay files produced
+    by older versions before they can be persisted again or formatted.
+    """
+    if not isinstance(row, dict):
+        return True
+    meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+    if row.get("global_train_eligible") is False \
+            or meta.get("global_train_eligible") is False:
+        return False
+    graph = meta.get("graph")
+    if isinstance(graph, dict):
+        try:
+            legacy_dynamic = (int(graph.get("depth") or 0) > 0
+                              and graph.get("spawned_by") not in (None, "__supervisor__"))
+        except (TypeError, ValueError):
+            legacy_dynamic = True
+        if (str(graph.get("context_mode") or "").strip().lower() == "parent_rows"
+                or bool(graph.get("dynamic")) or legacy_dynamic):
+            return False
+    prompt = row.get("prompt")
+    return not (isinstance(prompt, str) and "REFERENCE DATA" in prompt)
 
 
 def merge_pending(pending, incoming):
@@ -782,9 +811,17 @@ def to_samples(rollouts, skills=None):
     stale = defaultdict(int)
     samples = []
     for r in rollouts:
+        if not _globally_trainable(r):
+            stale["private_graph_context"] += 1
+            continue
         reward = r.get("reward")
         prompt = (r.get("prompt") or "").strip()
         if reward is None or reward < MIN_REWARD or not prompt:
+            continue
+        if r.get("mode") == "agent:aggregator":
+            # The global adapter emits SQL/chart tool calls. The Aggregator is
+            # a synthesis policy whose output is prose, not a worker action.
+            stale["non_tool_policy"] += 1
             continue
         if (r.get("mode") or "").startswith(("fallback", "error")):
             continue  # deterministic fallback / errors aren't policy to imitate
@@ -804,6 +841,20 @@ def to_samples(rollouts, skills=None):
                         # positions serving puts them (train == serve, multi-turn)
                         "history": r.get("history") or []})
     return samples, stale
+
+
+def tool_policy_rollouts(rollouts):
+    """Remove non-tool and private-context rows before replay persistence.
+
+    Older Studio versions mislabeled the Aggregator with a worker's last SQL.
+    Filtering only while formatting would make those poisoned rows live in the
+    durable pending/replay files forever. Drop them at ingestion as well; the
+    defensive checks in SFT/DPO formatting remain for direct callers.
+    """
+    return [row for row in (rollouts or [])
+            if not (isinstance(row, dict) and (
+                row.get("mode") == "agent:aggregator"
+                or not _globally_trainable(row)))]
 
 
 def mine_preference_pairs(rollouts, skills=None):
@@ -826,9 +877,15 @@ def mine_preference_pairs(rollouts, skills=None):
     # (source, norm-prompt) -> {completion: (best_reward, raw_prompt, context)}
     groups = defaultdict(dict)
     for r in rollouts:
+        if not _globally_trainable(r):
+            stale["private_graph_context"] += 1
+            continue
         prompt = (r.get("prompt") or "").strip()
         reward = r.get("reward")
         if not prompt or reward is None:
+            continue
+        if r.get("mode") == "agent:aggregator":
+            stale["non_tool_policy"] += 1
             continue
         if (r.get("mode") or "").startswith(("fallback", "error")):
             continue
@@ -1225,11 +1282,14 @@ def _training_kwargs(device):
     return kw
 
 
-def _load_base_model(base_model, dtype, device, grad_ckpt):
+def _load_base_model(base_model, dtype, device, grad_ckpt, *, base_revision=None):
     """from_pretrained + placement, with the two settings gradient checkpointing
     needs on a LoRA run (no KV cache, and inputs that carry grad)."""
     from transformers import AutoModelForCausalLM
-    model = AutoModelForCausalLM.from_pretrained(base_model, torch_dtype=dtype)
+    pretrained = {"torch_dtype": dtype}
+    if base_revision is not None:
+        pretrained["revision"] = base_revision
+    model = AutoModelForCausalLM.from_pretrained(base_model, **pretrained)
     if grad_ckpt:
         if getattr(model, "config", None) is not None:
             model.config.use_cache = False
@@ -1313,7 +1373,8 @@ def _device_and_dtype():
     return dev, dtype
 
 
-def _completion_features(tokenizer, sample, max_length=MAX_LENGTH):
+def _completion_features(tokenizer, sample, max_length=MAX_LENGTH,
+                         allow_prompt_truncation=True):
     """Tokenize one SFT sample while masking every non-assistant target token.
 
     The completion budget is reserved first. If context is too long, retain its
@@ -1349,6 +1410,10 @@ def _completion_features(tokenizer, sample, max_length=MAX_LENGTH):
             f"assistant completion uses {len(completion_ids)} tokens, leaving no context "
             f"inside STUDIO_TRAIN_MAX_LENGTH={max_length}")
     keep = max_length - len(completion_ids)
+    if len(prompt_ids) > keep and not allow_prompt_truncation:
+        raise ValueError(
+            f"complete trajectory uses {len(prompt_ids) + len(completion_ids)} tokens, "
+            f"above STUDIO_TRAIN_MAX_LENGTH={max_length}; trajectory truncation is disabled")
     if len(prompt_ids) > keep:
         # Preserve both the skill/source prefix and the live user suffix. Any
         # removed middle is old history/schema detail, never the target label.
@@ -1389,7 +1454,8 @@ def _completion_collator(tokenizer):
     return collate
 
 
-def train_lora(samples, base_model, out_dir, epochs):
+def train_lora(samples, base_model, out_dir, epochs, adapter_kind="tool_call",
+               allow_prompt_truncation=True, *, base_revision=None):
     """Reward-filtered SFT of a small LoRA adapter on BitNet's bf16 masters.
 
     This is the GPU half of the system (serving BitNet is the CPU half — see
@@ -1413,12 +1479,16 @@ def train_lora(samples, base_model, out_dir, epochs):
             f"  (missing: {e.name}). Use --dry-run to exercise the loop without it.")
 
     announce_model_fetch(base_model)
-    tok = AutoTokenizer.from_pretrained(base_model)
+    tokenizer_args = {"revision": base_revision} if base_revision is not None else {}
+    tok = AutoTokenizer.from_pretrained(base_model, **tokenizer_args)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
     try:
-        features = [_completion_features(tok, sample) for sample in samples]
+        features = [_completion_features(
+            tok, sample, max_length=MAX_LENGTH,
+            allow_prompt_truncation=allow_prompt_truncation)
+            for sample in samples]
     except ValueError as exc:
         raise SystemExit(f"[trainer] refusing label-less/truncated SFT sample: {exc}") from None
     ds = Dataset.from_list(features)
@@ -1429,12 +1499,20 @@ def train_lora(samples, base_model, out_dir, epochs):
     _, steps = _print_step_plan(len(samples), "samples", epochs)
     grad_ckpt = _grad_checkpoint_on(device)
     model = _guard_oom("loading the base model", device, dtype_name,
-                       _load_base_model, base_model, dtype, device, grad_ckpt)
+                       _load_base_model, base_model, dtype, device, grad_ckpt,
+                       base_revision=base_revision)
     lora = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
                       task_type="CAUSAL_LM",
                       target_modules=["q_proj", "k_proj", "v_proj", "o_proj"])
     model = get_peft_model(model, lora)
-    adapter_dir = os.path.join(out_dir, f"tool_call-{int(time.time())}")
+    # ``adapter_kind`` lets the complete-trajectory trainer share the proven
+    # PEFT machinery without publishing a directory under the tool-call name.
+    # Keep the default for every existing caller and reject path separators so
+    # a registry kind can never escape ``out_dir``.
+    adapter_kind = str(adapter_kind or "").strip()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", adapter_kind):
+        raise SystemExit("[trainer] adapter_kind must be a safe lowercase identifier")
+    adapter_dir = os.path.join(out_dir, f"{adapter_kind}-{int(time.time())}")
     cfg = TrainingArguments(output_dir=adapter_dir, num_train_epochs=epochs,
                             learning_rate=2e-4, logging_steps=_log_every(steps),
                             save_strategy="no", report_to=[], remove_unused_columns=False,
@@ -1458,7 +1536,8 @@ def train_lora(samples, base_model, out_dir, epochs):
     return adapter_dir, metrics
 
 
-def train_dpo(pairs, base_model, out_dir, epochs):
+def train_dpo(pairs, base_model, out_dir, epochs, adapter_kind="tool_call", *,
+              base_revision=None):
     """Direct Preference Optimization of a LoRA adapter — genuine preference-based
     RL. Optimizes the policy so the chosen (higher-reward) completion is preferred
     over the rejected one, relative to a frozen reference (the base with the LoRA
@@ -1481,7 +1560,8 @@ def train_dpo(pairs, base_model, out_dir, epochs):
             f"  (missing: {e.name}). Use --dry-run to mine pairs without it.")
 
     announce_model_fetch(base_model)
-    tok = AutoTokenizer.from_pretrained(base_model)
+    tokenizer_args = {"revision": base_revision} if base_revision is not None else {}
+    tok = AutoTokenizer.from_pretrained(base_model, **tokenizer_args)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
 
@@ -1515,11 +1595,15 @@ def train_dpo(pairs, base_model, out_dir, epochs):
     _, steps = _print_step_plan(len(pairs), "pairs", epochs)
     grad_ckpt = _grad_checkpoint_on(device)
     model = _guard_oom("loading the base model", device, dtype_name,
-                       _load_base_model, base_model, dtype, device, grad_ckpt)
+                       _load_base_model, base_model, dtype, device, grad_ckpt,
+                       base_revision=base_revision)
     lora = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
                       task_type="CAUSAL_LM",
                       target_modules=["q_proj", "k_proj", "v_proj", "o_proj"])
-    adapter_dir = os.path.join(out_dir, f"tool_call-dpo-{int(time.time())}")
+    adapter_kind = str(adapter_kind or "").strip()
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", adapter_kind):
+        raise SystemExit("[trainer] adapter_kind must be a safe lowercase identifier")
+    adapter_dir = os.path.join(out_dir, f"{adapter_kind}-dpo-{int(time.time())}")
     cfg = DPOConfig(output_dir=adapter_dir, num_train_epochs=epochs,
                     learning_rate=5e-5, beta=DPO_BETA, logging_steps=_log_every(steps),
                     save_strategy="no", report_to=[], max_length=MAX_LENGTH,
@@ -1889,8 +1973,10 @@ def run_once(token, dry_run=False, defer_publish=False):
         raise SystemExit("[trainer] rollout stream cursor moved backwards or is not finite; checkpoint did not change")
     if not isinstance(incoming, list):
         raise SystemExit("[trainer] rollout stream returned no rollout list; checkpoint did not change")
+    incoming = tool_policy_rollouts(incoming)
+    pending = tool_policy_rollouts(pending)
     batch = merge_pending(pending, incoming)
-    replay_before = load_replay_corpus()
+    replay_before = tool_policy_rollouts(load_replay_corpus())
     rollouts = merge_replay(replay_before, batch)
     # Cursor + raw candidates commit together before a real round. A crash,
     # OOM, failed publish, or sub-threshold return can therefore replay every

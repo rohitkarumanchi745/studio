@@ -1,0 +1,20 @@
+The JSON Schemas in this folder are copied unchanged from Apache Ossie
+(incubating), https://github.com/apache/ossie, at commit
+34e4d3752b8bc35cb5d6afbfa079bf89cffccb72 (2026-11-26):
+
+  ossie-schema.json   core-spec/ossie-schema.json   (semantic model 0.3.0.dev0)
+  ontology.json       ontology/ontology.json        (ontology 0.3.0.dev0)
+  mapping.json        ontology/mapping.json         (mapping 0.3.0.dev0)
+
+Apache Ossie (incubating)
+Copyright 2026 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (http://www.apache.org/).
+
+Licensed under the Apache License, Version 2.0:
+http://www.apache.org/licenses/LICENSE-2.0
+
+0.3.0.dev0 is an unreleased, mutable draft. To move to a newer one, copy the
+three files from that commit, update the commit above and SPEC_COMMIT in
+app/ossie.py, and run tests/test_ossie.py.

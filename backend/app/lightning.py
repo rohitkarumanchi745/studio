@@ -131,29 +131,43 @@ def agl_available():
     return out
 
 
+def _score(mode, failed, has_sql, has_rows, chart_type, panels, errors):
+    if mode != "agent":
+        return None
+    if failed:
+        return 0.0
+    r = 0.35  # answered at all
+    if has_sql:
+        r += 0.25  # grounded in a real query
+    if has_rows:
+        r += 0.15  # the query produced data
+    if chart_type and chart_type != "table":
+        r += 0.15  # visualized the answer
+    if panels > 1:
+        r += 0.10  # multi-view answer
+    r -= 0.10 * min(errors, 2)  # stumbles along the way
+    return round(max(0.0, min(1.0, r)), 2)
+
+
 def heuristic_reward(result):
     """Score a run 0..1 from observable outcomes. User feedback replaces this.
 
     Fallback-mode runs return None — deterministic previews aren't agent
     behavior, and training on them would teach nothing.
     """
-    if result.get("mode") != "agent":
-        return None
-    text = result.get("text") or ""
-    if text.startswith("(Agent error"):
-        return 0.0
-    r = 0.35  # answered at all
-    if result.get("sql"):
-        r += 0.25  # grounded in a real query
-    if result.get("rows"):
-        r += 0.15  # the query produced data
     chart = result.get("chart") or {}
-    if chart.get("type") and chart.get("type") != "table":
-        r += 0.15  # visualized the answer
-    if len(result.get("panels") or []) > 1:
-        r += 0.10  # multi-view answer
-    r -= 0.10 * min(len(result.get("errors") or []), 2)  # stumbles along the way
-    return round(max(0.0, min(1.0, r)), 2)
+    return _score(result.get("mode"), (result.get("text") or "").startswith("(Agent error"),
+                  bool(result.get("sql")), bool(result.get("rows")), chart.get("type"),
+                  len(result.get("panels") or []), len(result.get("errors") or []))
+
+
+def heuristic_reward_of_trace(trace, meta):
+    """The same score, rebuilt from a stored chat trace — what a run goes back
+    to when its user takes their feedback back. Every input is on the row
+    (record_chat_trace stores them), so this equals the score it was given."""
+    return _score(trace.get("mode"), not trace.get("ok"), bool(trace.get("sql")),
+                  (trace.get("row_count") or 0) > 0, trace.get("chart_type"),
+                  trace.get("panel_count") or 0, len((meta or {}).get("errors") or []))
 
 
 def agent_reward(role, sub):
@@ -171,6 +185,12 @@ def agent_reward(role, sub):
         return 0.0
 
     if role == "aggregator":
+        # The terminal may still provide a useful partial synthesis, but it is
+        # not a successful whole-plan example when any planned worker failed
+        # or was skipped.  A zero reward keeps incomplete runs out of positive
+        # training and leaves them available as recovery/negative examples.
+        if sub.get("errors"):
+            return 0.0
         if not text.strip():
             return 0.0
         r = 0.4
@@ -191,27 +211,174 @@ def agent_reward(role, sub):
     return round(max(0.0, min(1.0, r)), 2)
 
 
+_REFERENCE_CONTEXT_MARKER = "REFERENCE DATA"
+
+
+def _safe_graph_meta(graph_meta):
+    """Reduce runtime graph metadata to server-owned structural fields.
+
+    Spawn requests contain model-authored tasks and reasons. A worker that has
+    seen warehouse rows can repeat a cell in either field, so those payloads
+    must never cross the trace/training boundary. Counts retain useful audit
+    information without retaining the model-authored text.
+    """
+    if not isinstance(graph_meta, dict):
+        return None
+
+    context_mode = str(graph_meta.get("context_mode") or "none").strip().lower()
+    if context_mode not in {"none", "parent_rows"}:
+        context_mode = "none"
+
+    def _identifier(value):
+        return str(value or "")[:160] or None
+
+    def _bounded_int(value, default, maximum):
+        try:
+            return min(maximum, max(0, int(value)))
+        except (TypeError, ValueError):
+            return default
+
+    def _collection_count(value):
+        return len(value) if isinstance(value, (list, tuple)) else 0
+
+    spawned = graph_meta.get("spawned")
+    if not isinstance(spawned, list):
+        spawned = []
+    spawned_by = _identifier(graph_meta.get("spawned_by"))
+    depth = _bounded_int(graph_meta.get("depth"), 0, 100)
+    # The explicit bit is authoritative for new traces. The ancestry fallback
+    # recognizes runtime children written by the first graph implementation.
+    dynamic = bool(graph_meta.get("dynamic")) or (
+        depth > 0 and spawned_by not in (None, "__supervisor__"))
+    safe = {
+        "node_id": _identifier(graph_meta.get("node_id")),
+        "spawned_by": spawned_by,
+        "depth": depth,
+        "dynamic": dynamic,
+        "context_mode": context_mode,
+        "spawned": [_identifier(item) for item in spawned[:3] if _identifier(item)],
+        "spawn_request_count": _bounded_int(
+            graph_meta.get("spawn_request_count",
+                           _collection_count(graph_meta.get("spawn_requests"))), 0, 3),
+        "spawn_rejection_count": _bounded_int(
+            graph_meta.get("spawn_rejection_count",
+                           _collection_count(graph_meta.get("spawn_rejections"))), 0, 20),
+    }
+    if graph_meta.get("aggregate"):
+        safe["aggregate"] = True
+    # Open swarm: the worker was shown other agents' posts, which its recorded
+    # prompt does not contain. Only the fact is kept, never the posts.
+    if _bounded_int(graph_meta.get("swarm_seen"), 0, 10_000) > 0:
+        safe["swarm"] = True
+    return safe
+
+
+def global_training_eligible(meta):
+    """Whether a trace is safe input to a shared/global training policy.
+
+    The global BitNet adapter is shared across users. Every runtime-spawned
+    child's task is excluded because its parent may have copied a warehouse
+    cell into that task even when it requested ``context=none``. Static nodes
+    that explicitly consume upstream rows are excluded as well. Stripping the
+    values and training on the remainder would create an unfaithful
+    prompt/action pair. The marker/ancestry checks protect legacy traces.
+    """
+    if not isinstance(meta, dict):
+        return True
+    # Aggregator conditioning contains worker-derived answers and SQL. Legacy
+    # rows predate the explicit graph.aggregate bit, so role is the durable
+    # fail-closed boundary for local replay and remote Agent Lightning emits.
+    if str(meta.get("role") or "").strip().lower() == "aggregator":
+        return False
+    if meta.get("global_train_eligible") is False:
+        return False
+    graph = meta.get("graph")
+    if isinstance(graph, dict):
+        try:
+            legacy_dynamic = (int(graph.get("depth") or 0) > 0
+                              and graph.get("spawned_by") not in (None, "__supervisor__"))
+        except (TypeError, ValueError):
+            legacy_dynamic = True
+        if (str(graph.get("context_mode") or "").strip().lower() == "parent_rows"
+                or bool(graph.get("dynamic")) or legacy_dynamic
+                or bool(graph.get("aggregate")) or bool(graph.get("swarm"))):
+            return False
+    conditioning = meta.get("conditioning_prompt")
+    return not (isinstance(conditioning, str)
+                and _REFERENCE_CONTEXT_MARKER in conditioning)
+
+
 def record_agent_rollout(user, conversation_id, prompt, agent_name, role, sub,
-                         duration_ms=None):
+                         duration_ms=None, conditioning_prompt=None, history=None,
+                         graph_meta=None):
     """Persist one agent's decision as its own rollout, scored by its role. Uses
     the raw user prompt (not an agent-prefixed one) so per-agent rollouts don't
-    inflate the distinct-prompt count that gates training readiness."""
+    inflate the distinct-prompt count that gates training readiness.
+
+    ``conditioning_prompt`` is the task the worker/reasoner saw unless it
+    contains graph reference rows or was authored by a runtime parent. Those
+    prompts are deliberately ephemeral: the trace retains only the root prompt
+    plus structural graph ancestry and is excluded from shared/global training.
+    """
+    root_prompt = prompt or ""
+    actual_prompt = conditioning_prompt if conditioning_prompt is not None else root_prompt
+    is_aggregator = role == "aggregator"
+    safe_graph = _safe_graph_meta(graph_meta)
+    private_graph_context = bool(
+        (safe_graph and safe_graph["context_mode"] == "parent_rows")
+        or (actual_prompt != root_prompt
+            and _REFERENCE_CONTEXT_MARKER in str(actual_prompt)))
+    dynamic_graph_context = bool(safe_graph and safe_graph["dynamic"])
+    aggregate_graph_context = bool(safe_graph and safe_graph.get("aggregate"))
+    swarm_graph_context = bool(safe_graph and safe_graph.get("swarm"))
+    unsafe_graph_conditioning = (private_graph_context or dynamic_graph_context
+                                 or aggregate_graph_context or swarm_graph_context)
+    if unsafe_graph_conditioning:
+        # Never persist the warehouse-derived context. Replacing it with the
+        # root prompt also makes rollout_input() safe for diagnostics; the
+        # eligibility bit below prevents this unfaithful pair being trained.
+        actual_prompt = root_prompt
+    trace_meta = {
+        "agent": agent_name, "agents": [agent_name], "role": role,
+        "root_prompt": root_prompt,
+        "conditioning_prompt": actual_prompt,
+        "history": history or [],
+    }
+    if safe_graph:
+        trace_meta["graph"] = safe_graph
+        trace_meta["global_train_eligible"] = not unsafe_graph_conditioning
+    if unsafe_graph_conditioning:
+        trace_meta["conditioning_redacted"] = (
+            "parent_rows" if private_graph_context else
+            "dynamic_task" if dynamic_graph_context else
+            "swarm_board" if swarm_graph_context else
+            "aggregate_results")
+        trace_meta["global_train_eligible"] = False
     try:
         tid = db.add_trace(
-            user, conversation_id=conversation_id, prompt=(prompt or "")[:1000],
+            user, conversation_id=conversation_id, prompt=root_prompt[:1000],
             model=sub.get("model"), mode=f"agent:{role}",
-            source=sub.get("_source") or sub.get("source"), sql=sub.get("sql"),
-            ok=not (sub.get("text") or "").startswith(("(agent error", "(Agent error")),
+            # A synthesis agent did not execute whichever worker query happens
+            # to back the top-level displayed table. Never label that SQL as
+            # its action: doing so poisons the global tool-call adapter and
+            # emits a fictitious studio.query trajectory event.
+            source="*" if is_aggregator else sub.get("_source") or sub.get("source"),
+            sql=None if is_aggregator else sub.get("sql"),
+            ok=(not sub.get("errors") and not (sub.get("text") or "").startswith(
+                ("(agent error", "(Agent error", "(Orchestrator error"))),
             error=(sub.get("errors") or [None])[0],
             row_count=len(sub.get("rows") or []),
             chart_type=(sub.get("chart") or {}).get("type"),
             panel_count=len(sub.get("panels") or []), duration_ms=duration_ms,
             reward=agent_reward(role, sub), reward_source="per_agent",
-            meta={"agent": agent_name, "agents": [agent_name], "role": role},
+            meta=trace_meta,
         )
     except Exception:
         return None
-    _enqueue_emit(tid)
+    # Agent Lightning's remote store is another training sink. Do not ship a
+    # row-conditioned rollout merely because Studio's local trainer filters it.
+    if global_training_eligible(trace_meta):
+        _enqueue_emit(tid)
     return tid
 
 
@@ -226,6 +393,16 @@ def record_chat_trace(user, conversation_id, prompt, result, duration_ms, histor
     learnable WITH the turns that give it meaning."""
     errors = result.get("errors") or []
     chart = result.get("chart") or {}
+    # Web search output (Bing, Google, Brave) may not train AI models under
+    # their terms: a run that used it, or whose history holds an answer that
+    # did, is kept out of every training path, and that answer's text is not kept.
+    from .general_tools import NO_TRAIN
+    bing = (result.get("web_grounding") or {}).get("provider") in NO_TRAIN
+    # An open swarm's turn whose agents read each other's posts: its SQL may
+    # use ids no prompt contains, so it is no faithful prompt → SQL example.
+    graph = result.get("graph")
+    swarm = graph.get("swarm") if isinstance(graph, dict) else None
+    swarm_seen = isinstance(swarm, dict) and bool(swarm.get("seen"))
     try:
         tid = db.add_trace(
             user,
@@ -252,8 +429,15 @@ def record_chat_trace(user, conversation_id, prompt, result, duration_ms, histor
                   "qcache_id": result.get("_qcache_id"),
                   "qcache_feedback_mode": result.get("_qcache_feedback_mode"),
                   # trimmed to keep the trace row lean; same order the model saw
-                  "history": [{"role": h["role"], "text": (h.get("text") or "")[:600]}
-                              for h in (history or [])][-8:]},
+                  "history": [{"role": h["role"],
+                               "text": "[an answer grounded in web search results]"
+                               if h.get("web") or h.get("bing") else (h.get("text") or "")[:600]}
+                              for h in (history or [])][-8:],
+                  **({"bing_grounded": True, "web_grounded": True, "global_train_eligible": False}
+                     if bing or any(h.get("web") or h.get("bing") for h in (history or []))
+                     else {}),
+                  **({"swarm_board": True, "global_train_eligible": False}
+                     if swarm_seen else {})},
         )
     except Exception:
         return None  # learning must never break answering
@@ -312,13 +496,18 @@ def record_pipeline_outcome(user, *, run_id, prompt, source, action, status,
         tid = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
             ["studio-pipeline-outcome", str(user["id"]), str(run_id)])))
         meta = {"action": action, "run_id": str(run_id), "status": status,
-                "agents": ["Pipeline executor"], "errors": [str(error)[:500]] if error else []}
+                "agents": ["Pipeline executor"], "errors": [str(error)[:500]] if error else [],
+                # Complete bundles/platform payloads are not labels for the
+                # generic one-query tool adapter. Airflow has its own typed
+                # encrypted trajectory below; the other recipes remain local
+                # owner-scoped execution memory only.
+                "global_train_eligible": False}
         if repairs_run_id and str(repairs_run_id) != str(run_id):
             meta["repairs_run_id"] = str(repairs_run_id)
         now = time.time()
         with db.connect() as c:
             revision = db.next_training_revision(c)
-            cur = c.execute(
+            c.execute(
                 "INSERT INTO agent_traces (id,user_id,email,role,conversation_id,prompt,"
                 "mode,source,sql,ok,error,panel_count,duration_ms,reward,reward_source,meta,"
                 "updated_at,training_revision,created_at) "
@@ -328,71 +517,47 @@ def record_pipeline_outcome(user, *, run_id, prompt, source, action, status,
                  int(success), str(error)[:500] if error else None,
                  len(action.get("steps") or []), duration_ms, 1.0 if success else 0.0,
                  "pipeline_outcome", json.dumps(meta), now, revision, now))
-            if cur.rowcount == 1:
-                # The trace and its delivery job commit together. If the
-                # queue is unavailable, the caller can retry this run id.
-                _enqueue_emit(tid, conn=c)
+            # Keep the observed owner trace local. Sending this complete
+            # pipeline bundle to the generic Agent Lightning tool-policy
+            # stream would mislabel it as a scalar run_sql trajectory.
             c.commit()
+        if kind == "airflow_dag":
+            try:
+                from . import policy_trajectories
+                plan = action["plan"]
+                target_tasks = []
+                for task in plan["tasks"]:
+                    projected = {key: task[key] for key in
+                                 ("id", "name", "source", "sql", "depends_on")}
+                    if task.get("produces"):
+                        projected["produces"] = task["produces"]
+                    target_tasks.append(projected)
+                target = {
+                    "version": 1, "name": plan["name"],
+                    "dag_id": plan["dag_id"], "source": plan["source"],
+                    "schedule": None, "parameters": plan.get("parameters") or {},
+                    "tasks": target_tasks, "missing": [],
+                }
+                contract_input = {"prompt": str(prompt or ""),
+                                  "source": plan["source"]}
+                policy_trajectories.validate_contract_payload(
+                    policy_trajectories.AIRFLOW_DAG, contract_input, target)
+                policy_trajectories.capture(
+                    policy_trajectories.AIRFLOW_DAG, contract_input, target,
+                    user=user, scope=policy_trajectories.training_mode(),
+                    lineage=[str(value) for value in
+                             (run_id, repairs_run_id) if value],
+                    reward=1.0 if success else 0.0,
+                    training_opt_in=True,
+                    metadata={"teacher": "observed_airflow_plan",
+                              "physical_outcome": status})
+            except Exception:
+                # Learning may never change an already observed platform result.
+                pass
         return tid
     except Exception:
         log.warning("pipeline outcome could not be recorded for run %s", run_id, exc_info=True)
         return None
-
-
-def recent_pipeline_examples(user, source=None, limit=3):
-    """The caller's recent pipeline outcomes, for prompt context only.
-
-    SQL recipes are rechecked against current permissions and namespaces
-    without execution. Platform payloads stay owner-scoped; their consumer
-    must apply the usual platform validation/approval before any submission.
-    A user's thumbs-up does not turn an observed failed run into a proven
-    success: ``status`` comes from the immutable execution metadata.
-    """
-    from . import queryguard, rbac
-    from .connectors import get_connector
-
-    limit = max(1, min(int(limit), 10))
-    with db.connect() as c:
-        rows = c.execute(
-            "SELECT id,prompt,source,error,reward,meta FROM agent_traces "
-            "WHERE user_id=? AND mode='pipeline' ORDER BY created_at DESC LIMIT ?",
-            (user["id"], max(30, limit * 10))).fetchall()
-    examples = []
-    for row in rows:
-        try:
-            meta = json.loads(row["meta"] or "{}")
-            action = meta.get("action") or {}
-            if meta.get("status") not in {"success", "succeeded", "succeeded_sql_only", "failed"}:
-                continue
-            if source and source != "*" and row["source"] != source:
-                continue
-            if action.get("type") == "sql_pipeline":
-                steps = action.get("steps") or []
-                if not steps:
-                    continue
-                for step in steps:
-                    src = step.get("source") or row["source"]
-                    if source and source != "*" and src != source:
-                        raise ValueError("outside selected source")
-                    connector = get_connector(src)
-                    dialect = getattr(connector, "dialect", None)
-                    tokens, _ = queryguard._tokens(step["sql"])
-                    allowed = [queryguard._canon(parts[-1], dialect)
-                               for parts, _ in queryguard._table_refs(tokens)
-                               if rbac.can_access(user["role"], src, parts[-1].text)]
-                    queryguard.validate(step["sql"], allowed,
-                                        qualifiers=connector.qualifiers(), dialect=dialect)
-            elif action.get("type") != "platform_run":
-                continue
-            examples.append({"trace_id": row["id"], "run_id": meta.get("run_id"),
-                             "prompt": row["prompt"], "source": row["source"],
-                             "action": action, "status": meta["status"], "error": row["error"],
-                             "reward": row["reward"], "repairs_run_id": meta.get("repairs_run_id")})
-        except (KeyError, TypeError, ValueError, queryguard.QueryRejected):
-            continue
-        if len(examples) >= limit:
-            break
-    return examples
 
 
 def export_rollouts(path, limit=5000):
@@ -403,6 +568,8 @@ def export_rollouts(path, limit=5000):
             if t.get("reward") is None:
                 continue
             meta = json.loads(t.get("meta") or "{}")
+            if not global_training_eligible(meta):
+                continue
             f.write(json.dumps({
                 "prompt": t["prompt"],
                 "response": (meta.get("action")
@@ -541,15 +708,16 @@ def rollout_input(t):
     data_id is the Studio trace id: the server's /rollouts/terminal projection
     exposes input["data_id"], which is how the verl trainer joins a finished
     rollout back to the row it came from."""
+    meta = t.get("meta") or {}
     return {
         "data_id": t["id"],
-        "prompt": t.get("prompt"),
+        "prompt": meta.get("conditioning_prompt") or t.get("prompt"),
         "source": t.get("source"),
         "table": t.get("tbl"),
         "conversation_id": t.get("conversation_id"),
         # The turns the model actually saw, so training conditions the way
         # serving does (see record_chat_trace).
-        "history": (t.get("meta") or {}).get("history") or [],
+        "history": meta.get("history") or [],
     }
 
 
@@ -736,6 +904,11 @@ def emit_trace(trace_id):
         # The trace was deleted (or never landed): nothing to deliver, and
         # nothing a retry would fix.
         return {"skipped": "unknown_trace", "trace_id": trace_id}
+    if not global_training_eligible(t.get("meta")):
+        # Jobs written before the privacy gate may still be queued or revived
+        # by the delivery reconciler. Re-check at the final side-effect
+        # boundary so those traces can never reach the shared AGL store.
+        return {"skipped": "global_training_ineligible", "trace_id": trace_id}
     schemas = _schemas()
     _ensure_tables()
     try:

@@ -28,7 +28,7 @@ import re
 
 from fastapi import HTTPException
 
-from . import queries, queryguard, util
+from . import governance, queries, queryguard, util
 from .connectors.base import jsonify_rows
 
 # One blend is one in-memory table: cap it so a careless cartesian join cannot
@@ -140,6 +140,35 @@ def default_combine(parts):
     return f"SELECT {', '.join(sel)} FROM {frm}"
 
 
+def entity_combine(parts, user):
+    """INNER JOIN the parts on the key columns of ONE verified canonical entity
+    (metaentities.join_columns) — crm's customers.id with retail's
+    orders.customer_id — or None. Only verified mappings, and only members of
+    tables the parts read, are ever used."""
+    try:
+        from . import metaentities
+        found = metaentities.join_columns(parts, user)
+    except Exception:
+        return None
+    if not found:
+        return None
+    entity, keys = found
+    first = parts[0]
+    sel, frm = [], _quote(first["name"])
+    colsets = [p["columns"] for p in parts]
+    for p in parts:
+        for c in p["columns"]:
+            out = c if sum(c in cs for cs in colsets) == 1 else f"{p['name']}_{c}"
+            sel.append(f"{_quote(p['name'])}.{_quote(c)} AS {_quote(out)}")
+    for p in parts[1:]:
+        frm += (f" INNER JOIN {_quote(p['name'])} ON "
+                f"{_quote(first['name'])}.{_quote(keys[first['name']])} = "
+                f"{_quote(p['name'])}.{_quote(keys[p['name']])}")
+    note = " = ".join(f"{p['source']}.{p['name']}.{keys[p['name']]}" for p in parts)
+    return {"sql": f"SELECT {', '.join(sel)} FROM {frm}",
+            "label": f"joined on the verified {entity} key ({note})"}
+
+
 def _materialize(con, part):
     """Create one part as a typed DuckDB table and insert its rows."""
     cols = part["columns"]
@@ -168,8 +197,8 @@ def _harden(con):
 
 
 def lineage(parts, combined_label="blended table"):
-    """source -> table -> part -> blend, in the graph shape Lineage.jsx renders
-    (pipelines.lineage builds the same structure for pipeline steps)."""
+    """source -> table -> part -> blend: the provenance graph carried on a
+    blended answer."""
     sources, tables, steps, edges = {}, {}, [], []
     for i, p in enumerate(parts):
         src = p.get("source") or "?"
@@ -201,6 +230,11 @@ def blend(user, parts, combine_sql=None):
     if not parts or len(parts) < 2:
         raise HTTPException(400, "A blend needs at least two parts")
 
+    try:
+        policy_identity = governance.identity()
+    except Exception as exc:
+        raise HTTPException(503, f"Governance identity unavailable: {str(exc)[:200]}")
+
     taken, prepared = set(), []
     for i, p in enumerate(parts):
         name = _safe_name(p.get("name") or f"{p.get('source', 'part')}_{p.get('table', i)}", taken)
@@ -226,6 +260,12 @@ def blend(user, parts, combine_sql=None):
         _harden(con)
 
         sql = (combine_sql or "").strip() or default_combine(fetched)
+        entity_join = None
+        if not sql:
+            # No shared column — but a VERIFIED entity mapping may say which
+            # differently named keys carry the same thing across these sources.
+            entity_join = entity_combine(fetched, user)
+            sql = entity_join["sql"] if entity_join else None
         if not sql:
             shapes = "; ".join(f"{f['name']}({', '.join(f['columns'][:6])})" for f in fetched)
             raise HTTPException(
@@ -251,6 +291,18 @@ def blend(user, parts, combine_sql=None):
         except Exception:
             pass
 
+    # The rows above were filtered under exactly policy_identity. A policy
+    # change at any point during the concurrent fetch or local combine makes
+    # the materialized table impossible to re-mask safely (its aliases and
+    # joins no longer map one-to-one to source columns), so discard it rather
+    # than persisting a result from a mixed policy epoch.
+    try:
+        closing_identity = governance.identity()
+    except Exception as exc:
+        raise HTTPException(503, f"Governance identity unavailable: {str(exc)[:200]}")
+    if closing_identity != policy_identity:
+        raise HTTPException(409, "Governance changed while blending; retry the request")
+
     return {
         "columns": columns,
         "rows": rows,
@@ -259,4 +311,15 @@ def blend(user, parts, combine_sql=None):
         "parts": [{k: f[k] for k in ("name", "source", "table", "columns", "row_count")}
                   for f in fetched],
         "lineage": lineage(fetched),
+        # Why parts with no shared column could be joined at all (or None).
+        "join_basis": entity_join["label"] if entity_join else None,
+        # Server-minted from the post-verification parts. Never copy this from
+        # a client canvas payload: stored reads trust the envelope only because
+        # every SQL string here is the cleaned statement the gateway ran.
+        "blend_provenance": {
+            "kind": "blend_v1",
+            "governance_identity": policy_identity,
+            "inputs": [{k: f.get(k) for k in ("source", "table", "sql")}
+                       for f in fetched],
+        },
     }

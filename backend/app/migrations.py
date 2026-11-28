@@ -38,6 +38,7 @@ Invariants:
     to run `python -m app.migrate up` as an explicit release step.
 """
 import hashlib
+import json
 import logging
 import os
 import threading
@@ -219,12 +220,249 @@ def _m11_training_adapters_one_active(c, is_pg):
         "ON training_adapters(scope,kind) WHERE status='active'")
 
 
-def _m12_user_memory_rank_columns(c, is_pg):
+def _m12_agent_sessions_message_ids(c, is_pg):
+    # Exact chat-row provenance for a serialized transcript. It lets reads
+    # re-run current governance without replacing a stable fork with later
+    # turns from the original conversation. NULL marks a legacy row, which the
+    # reader only upgrades when its text is an exact visible subsequence.
+    _add_column(c, "agent_sessions", "conversation_message_ids", "TEXT", is_pg)
+
+
+def _m13_agent_sessions_forks(c, is_pg):
+    """Keep stable forks out of the canonical auto-checkpoint lookup.
+
+    Older builds created the canonical row first and each fork later. Mark all
+    but the oldest row for each (user, conversation) as a fork while adding
+    the explicit discriminator used by new writes.
+    """
+    _add_column(c, "agent_sessions", "is_fork", "INTEGER NOT NULL DEFAULT 0", is_pg)
+    if not _table_exists(c, "agent_sessions", is_pg):
+        return
+    rows = c.execute(
+        "SELECT id,user_id,conversation_id FROM agent_sessions "
+        "WHERE conversation_id IS NOT NULL ORDER BY user_id,conversation_id,created_at,id"
+    ).fetchall()
+    seen = set()
+    for row in rows:
+        key = (row["user_id"], row["conversation_id"])
+        if key in seen:
+            c.execute("UPDATE agent_sessions SET is_fork=1 WHERE id=?", (row["id"],))
+        else:
+            seen.add(key)
+
+
+def _m14_scrub_private_graph_trace_context(c, is_pg):
+    """Remove warehouse reference rows stored by the pre-gate DAG tracer.
+
+    Older dependent-node rollouts persisted their exact conditioning prompt,
+    including the bounded ``REFERENCE DATA`` block. New writes redact before
+    insertion, but an upgrade also has to clean values already at rest. The
+    migration keeps root/task identity and structural lineage while removing
+    model-authored request/rejection payloads that may repeat row values.
+    """
+    if (not _table_exists(c, "agent_traces", is_pg)
+            or not _column_exists(c, "agent_traces", "prompt", is_pg)
+            or not _column_exists(c, "agent_traces", "meta", is_pg)):
+        return
+
+    def _identifier(value):
+        return str(value or "")[:160] or None
+
+    def _bounded_int(value, default, maximum):
+        try:
+            return min(maximum, max(0, int(value)))
+        except (TypeError, ValueError):
+            return default
+
+    def _safe_graph(graph):
+        if not isinstance(graph, dict):
+            return None
+        spawned_by = _identifier(graph.get("spawned_by"))
+        depth = _bounded_int(graph.get("depth"), 0, 100)
+        context_mode = str(graph.get("context_mode") or "none").strip().lower()
+        if context_mode not in {"none", "parent_rows"}:
+            context_mode = "none"
+        spawned = graph.get("spawned") if isinstance(graph.get("spawned"), list) else []
+        dynamic = bool(graph.get("dynamic")) or (
+            depth > 0 and spawned_by not in (None, "__supervisor__"))
+        requests = graph.get("spawn_requests")
+        rejections = graph.get("spawn_rejections")
+        return {
+            "node_id": _identifier(graph.get("node_id")),
+            "spawned_by": spawned_by,
+            "depth": depth,
+            "dynamic": dynamic,
+            "context_mode": context_mode,
+            "spawned": [_identifier(item) for item in spawned[:3] if _identifier(item)],
+            "spawn_request_count": _bounded_int(
+                graph.get("spawn_request_count",
+                          len(requests) if isinstance(requests, list) else 0), 0, 3),
+            "spawn_rejection_count": _bounded_int(
+                graph.get("spawn_rejection_count",
+                          len(rejections) if isinstance(rejections, list) else 0), 0, 20),
+        }
+
+    rows = c.execute("SELECT id,prompt,meta FROM agent_traces WHERE meta IS NOT NULL").fetchall()
+    for row in rows:
+        raw = row["meta"] or ""
+        try:
+            meta = json.loads(raw)
+        except (TypeError, ValueError):
+            # A malformed legacy blob cannot be inspected field-by-field. Only
+            # replace it when the private-context marker proves it is unsafe.
+            if "REFERENCE DATA" not in str(raw):
+                continue
+            meta = {}
+        if not isinstance(meta, dict):
+            if "REFERENCE DATA" not in str(raw):
+                continue
+            meta = {}
+
+        graph = meta.get("graph")
+        safe_graph = _safe_graph(graph)
+        conditioning = meta.get("conditioning_prompt")
+        marker = isinstance(conditioning, str) and "REFERENCE DATA" in conditioning
+        graph_private = bool(safe_graph and (
+            safe_graph["context_mode"] == "parent_rows" or safe_graph["dynamic"]))
+        if not (marker or graph_private or meta.get("global_train_eligible") is False):
+            continue
+
+        root = meta.get("root_prompt")
+        if not isinstance(root, str):
+            root = str(row["prompt"] or "")
+        meta["root_prompt"] = root
+        meta["conditioning_prompt"] = root
+        meta["conditioning_redacted"] = (
+            meta.get("conditioning_redacted") or "legacy_graph_context")
+        meta["global_train_eligible"] = False
+        if safe_graph is not None:
+            meta["graph"] = safe_graph
+        else:
+            meta.pop("graph", None)
+        c.execute("UPDATE agent_traces SET meta=? WHERE id=?",
+                  (json.dumps(meta, separators=(",", ":")), row["id"]))
+
+
+def _m15_user_memory_rank_columns(c, is_pg):
     # memory.py dedups a re-remembered note by refreshing it (updated_at) and
     # ranks notes against the prompt (embedding). NULL updated_at reads as
     # created_at, so old notes keep their order.
     _add_column(c, "user_memory", "embedding", "TEXT", is_pg)
     _add_column(c, "user_memory", "updated_at", "REAL", is_pg)
+
+
+def _m16_kag_graph_provenance(c, is_pg):
+    # Before per-chunk provenance, a relationship summed its weight across
+    # documents under ONE source_name and entity counts only ever went up; no
+    # delete path touched the graph. So an old graph can hold evidence for
+    # chunks that are gone, relationships nothing proves any more, and
+    # inflated counts. The graph is derived data, and the chunks are the source
+    # of truth: drop evidence whose chunk is gone, drop every relationship that
+    # has no per-chunk provenance (that is every legacy one — its source_name
+    # cannot say which documents support it), recount entities, and queue a
+    # rebuild that re-derives relationships and exact counts from the chunks
+    # that survive. Retrieval already ignores anything without live evidence.
+    needed = ("kag_chunks", "kag_entities", "kag_edges", "kag_mentions",
+              "kag_edge_mentions", "background_jobs")
+    if not all(_table_exists(c, t, is_pg) for t in needed):
+        return
+    live = "EXISTS (SELECT 1 FROM kag_chunks k WHERE k.id = {t}.chunk_id)"
+    c.execute(f"DELETE FROM kag_mentions WHERE NOT {live.format(t='kag_mentions')}")
+    c.execute(f"DELETE FROM kag_edge_mentions WHERE NOT {live.format(t='kag_edge_mentions')}")
+    c.execute(
+        "DELETE FROM kag_edges WHERE NOT EXISTS (SELECT 1 FROM kag_edge_mentions m "
+        "WHERE m.collection = kag_edges.collection AND m.src = kag_edges.src "
+        "AND m.dst = kag_edges.dst AND m.relation = kag_edges.relation "
+        "AND m.access_scope = kag_edges.access_scope)")
+    c.execute(
+        "UPDATE kag_entities SET mentions = (SELECT COUNT(*) FROM kag_mentions m "
+        "WHERE m.collection = kag_entities.collection AND m.norm = kag_entities.norm "
+        "AND m.access_scope = kag_entities.access_scope)")
+    c.execute("DELETE FROM kag_entities WHERE mentions = 0")
+    job_id = "kag-graph-rebuild-m16"
+    if (c.execute("SELECT 1 FROM kag_chunks LIMIT 1").fetchone()
+            and not c.execute("SELECT 1 FROM background_jobs WHERE id=?", (job_id,)).fetchone()):
+        from . import jobs
+        jobs.enqueue("kag_graph_rebuild", {}, job_id=job_id, conn=c)
+
+
+def _m17_metagraph_backfill(c, is_pg):
+    # Sources saved before automatic discovery existed have never been
+    # discovered. Queue one discovery per enabled saved connection, so the
+    # metadata graph covers them without anyone re-saving a connection.
+    if not (_table_exists(c, "data_connections", is_pg)
+            and _table_exists(c, "background_jobs", is_pg)):
+        return
+    from . import jobs
+    for row in c.execute("SELECT name FROM data_connections WHERE enabled=1 "
+                         "ORDER BY name").fetchall():
+        job_id = f"metagraph-backfill-{row['name']}"
+        if not c.execute("SELECT 1 FROM background_jobs WHERE id=?", (job_id,)).fetchone():
+            jobs.enqueue("metagraph_discover", {"source": row["name"], "trigger": "backfill"},
+                         job_id=job_id, max_attempts=3, conn=c)
+
+
+def _m18_metagraph_sync_columns(c, is_pg):
+    # Continuous sync: when a discovery was queued, the change signal the last
+    # discovery saw, when the scheduler last checked, and a held removal.
+    for column, ctype in (("queued_at", "REAL"), ("synced_signal", "TEXT"),
+                          ("checked_at", "REAL"), ("held_removals", "TEXT"),
+                          ("held_at", "REAL")):
+        _add_column(c, "meta_sources", column, ctype, is_pg)
+
+
+def _m19_metagraph_relate_columns(c, is_pg):
+    # Relationship discovery: when relationships were last recomputed, and why
+    # the last attempt failed.
+    _add_column(c, "meta_sources", "related_at", "REAL", is_pg)
+    _add_column(c, "meta_sources", "relate_error", "TEXT", is_pg)
+
+
+def _m20_metagraph_freshness(c, is_pg):
+    # Freshness monitoring: the last freshness the scheduler recorded, so a
+    # change of it is logged once.
+    _add_column(c, "meta_sources", "freshness", "TEXT", is_pg)
+
+
+def _m21_query_cache_user_id(c, is_pg):
+    # Private query plans: a cached plan belongs to the user who asked it.
+    # Rows from before have no owner and are never replayed; their seen /
+    # reward counts still feed the learned-pattern statistics.
+    _add_column(c, "query_cache", "user_id", "TEXT", is_pg)
+    if db._has_column(c, "query_cache", "user_id"):        # skipped with a missing table
+        c.execute("CREATE INDEX IF NOT EXISTS idx_qcache_user "
+                  "ON query_cache(user_id, source, table_scope)")
+
+
+def _m22_metagraph_descriptions(c, is_pg):
+    # Table and column descriptions (catalog COMMENTs) in the metadata graph.
+    _add_column(c, "meta_objects", "description", "TEXT", is_pg)
+    _add_column(c, "meta_columns", "description", "TEXT", is_pg)
+
+
+def _m23_autopilot_checks_and_alerts(c, is_pg):
+    # Autopilot: a poll that does not fire updates the agent's check state
+    # instead of writing a run, and a fired run is an alert until it is seen.
+    _add_column(c, "autopilot_agents", "last_checked_at", "REAL", is_pg)
+    _add_column(c, "autopilot_agents", "last_check", "TEXT", is_pg)
+    _add_column(c, "autopilot_runs", "seen_at", "REAL", is_pg)
+    # The index lives here, not in init_tables: on an existing database
+    # init_tables runs before this migration has added the column.
+    if db._has_column(c, "autopilot_runs", "seen_at"):
+        c.execute("CREATE INDEX IF NOT EXISTS idx_autopilot_runs_unseen "
+                  "ON autopilot_runs(owner_id, seen_at)")
+        # Runs from before alerts existed are history, not news.
+        c.execute("UPDATE autopilot_runs SET seen_at = COALESCE(finished_at, started_at) "
+                  "WHERE seen_at IS NULL")
+        # The 'skipped' rows a non-firing poll used to write are noise.
+        c.execute("DELETE FROM autopilot_runs WHERE status = 'skipped'")
+
+
+def _m24_autopilot_chat(c, is_pg):
+    # Autopilot from chat: the conversation an agent posts its runs to, and
+    # whether it draws with D3 (made in the D3 & artifacts window).
+    _add_column(c, "autopilot_agents", "conversation_id", "TEXT", is_pg)
+    _add_column(c, "autopilot_agents", "visual", "INTEGER", is_pg)
 
 
 MIGRATIONS = [
@@ -239,7 +477,19 @@ MIGRATIONS = [
     (9, "training_adapters.sha256", _m9_training_adapters_sha256),
     (10, "agent_traces.training_revision", _m10_agent_traces_updated_at),
     (11, "training_adapters.one_active", _m11_training_adapters_one_active),
-    (12, "user_memory.embedding+updated_at", _m12_user_memory_rank_columns),
+    (12, "agent_sessions.conversation_message_ids", _m12_agent_sessions_message_ids),
+    (13, "agent_sessions.is_fork", _m13_agent_sessions_forks),
+    (14, "agent_traces.scrub_private_graph_context", _m14_scrub_private_graph_trace_context),
+    (15, "user_memory.embedding+updated_at", _m15_user_memory_rank_columns),
+    (16, "kag graph per-chunk provenance + rebuild", _m16_kag_graph_provenance),
+    (17, "metagraph discovery backfill", _m17_metagraph_backfill),
+    (18, "meta_sources sync columns", _m18_metagraph_sync_columns),
+    (19, "meta_sources relate columns", _m19_metagraph_relate_columns),
+    (20, "meta_sources freshness", _m20_metagraph_freshness),
+    (21, "query_cache.user_id", _m21_query_cache_user_id),
+    (22, "meta_objects/meta_columns description", _m22_metagraph_descriptions),
+    (23, "autopilot check state + run alerts", _m23_autopilot_checks_and_alerts),
+    (24, "autopilot agents post to a chat", _m24_autopilot_chat),
 ]
 
 

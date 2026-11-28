@@ -11,10 +11,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import (auth, autopilot, catalog, chat, connections, dashboards, db, flow, freshness,
-               governance, jobs, kag, kag_graph, keys, learned_rules, mcp, memory,
-               migrations, pipelines, pybuild, qcache, queries, redteam, repos, semantic,
-               sessions, supervisor, toolbuilder, trainer)
+from . import (auth, autopilot, catalog, chat, clusters, confluence, connections, dashboards, db, destinations,
+               exports,
+               freshness,
+               governance, jobs, kag, kag_graph, keys, learned_rules, mcp, memory, metacdc, metagraph,
+               migrations, ossie,
+               policy_trajectories, pybuild,
+               qcache, queries, redteam, repos, retention, semantic, sessions, supervisor,
+               toolbuilder, trainer)
 from .agent import llm_available, llm_spec
 from .connectors import objectstore
 from .connectors.demo import seed
@@ -39,12 +43,16 @@ app.add_middleware(
 # single URL per endpoint in dev, prod and /docs. Anything in front of the app
 # (reverse proxies, auth gateways) only needs to protect the /api prefix.
 _ROUTERS = (auth.router, catalog.router, chat.router, dashboards.router,
-            queries.router, pipelines.router, governance.router,
+            queries.router, governance.router,
             supervisor.router, mcp.router, pybuild.router, toolbuilder.router,
-            kag.router, repos.router, repos._settings, sessions.router,
-            flow.router, trainer.router, freshness.router, objectstore.router,
+            kag.router, repos.router, repos._settings, confluence.router, sessions.router,
+            trainer.router, policy_trajectories.router,
+            freshness.router, objectstore.router,
             semantic.router, autopilot.router, redteam.router, m365.router,
-            connections.router, memory.router, learned_rules.router)
+            connections.router, memory.router, learned_rules.router, retention.router,
+            metagraph.router, metacdc.router, ossie.router, exports.router,
+            destinations.router,
+            clusters.router)
 for _router in _ROUTERS:
     app.include_router(_router, prefix="/api")
 
@@ -63,12 +71,12 @@ def init_state():
     from . import bootstrap
     bootstrap.enforce()
     chat.init_tables()
-    # Expire stored result rows past STUDIO_MESSAGE_ROWS_RETENTION_DAYS (0 = never); a scheduler will own this later.
-    chat.purge_message_rows()
+    # Result-row retention runs on the scheduler (retention.tick_once), never at
+    # boot: a boot-time purge removed history the moment a setting changed.
+    retention.init_tables()
     dashboards.init_tables()
     keys.init_tables()
     queries.init_tables()
-    pipelines.init_tables()
     governance.init_tables()
     governance.load()
     semantic.init_tables()
@@ -78,15 +86,18 @@ def init_state():
     toolbuilder.init_tables()
     kag.init_tables()
     kag_graph.init_tables()
+    metagraph.init_tables()
     repos.init_tables()
     sessions.init_tables()
-    flow.init_tables()
     qcache.init_tables()
     trainer.init_tables()
+    policy_trajectories.init_tables()
     redteam.init_tables()
     objectstore.init_tables()
     autopilot.init_tables()
     connections.init_tables()
+    clusters.init_tables()
+    destinations.init_tables()
     learned_rules.init_tables()
     # Microsoft 365 / Graph extraction tables (graph_accounts / _subscriptions /
     # _items). CREATE-only DDL, safe on SQLite and Postgres; inert when dormant.

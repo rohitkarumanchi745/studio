@@ -45,6 +45,23 @@ ADMIN = {"id": "u-admin", "email": "admin@studio.test", "role": "admin", "name":
 ANALYST = {"id": "u-analyst", "email": "ana@studio.test", "role": "analyst", "name": "Ana"}
 
 
+def _persist_user(user):
+    """Approval re-checks the requester's CURRENT account, so the people these
+    tests submit as must exist, as every real requester does."""
+    with db.connect() as c:
+        # Test modules share one database, and several use the same email under
+        # different ids; taking the real one here broke whichever module came
+        # later. Approval looks the requester up by id, so an id-derived
+        # address — unique by construction — is all these rows need.
+        email = f"{user['id']}@persisted.test"
+        c.execute(
+            "INSERT INTO users (id,email,password_hash,name,role,verified,created_at) "
+            "VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            (user["id"], email, db.UNUSABLE_PASSWORD_HASH, user["name"],
+             user["role"], 1, time.time()))
+        c.commit()
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _tables():
     db.init_db()
@@ -52,6 +69,8 @@ def _tables():
     mcp.init_tables()
     toolbuilder.init_tables()
     seed()
+    for user in (ADMIN, ANALYST):
+        _persist_user(user)
     yield
 
 
@@ -184,6 +203,9 @@ def test_approval_registers_the_server_exactly_once(no_warehouse, monkeypatch):
 
 
 def test_rejection_registers_nothing(no_warehouse):
+    # What THIS rejection registers: other test modules share the database and
+    # may have approved tools for the same analyst id.
+    before = set(mcp.registered(ANALYST))
     a = toolbuilder.build(BuildIn(prompt="never approved", kind="mcp"), user=ANALYST)
     sub = toolbuilder.submit(a["id"], SubmitIn(source="demo"), user=ANALYST)
     supervisor.reject(sub["job"]["id"], user=ADMIN)
@@ -193,7 +215,7 @@ def test_rejection_registers_nothing(no_warehouse):
     assert got["server_name"] is None
     assert not os.path.exists(
         os.path.join(os.environ["STUDIO_TOOLBUILDER_DIR"], f"srv_{a['id']}.py"))
-    assert not [n for n in mcp.registered(ANALYST) if n.startswith("tb_")]
+    assert set(mcp.registered(ANALYST)) == before
 
 
 def test_non_admin_cannot_approve_an_artifact(no_warehouse):

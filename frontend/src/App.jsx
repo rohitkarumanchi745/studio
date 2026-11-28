@@ -4,20 +4,19 @@ import { api, exchangeSsoCode, getToken, getUser, setSession } from "./api";
 import Activity from "./components/Activity";
 import Agents from "./components/Agents";
 import Autopilot from "./components/Autopilot";
-import Chat from "./components/Chat";
+import Chat, { isVisualConversation } from "./components/Chat";
 import Dashboard from "./components/Dashboard";
 import DashboardList from "./components/DashboardList";
-import Flow from "./components/Flow";
 import Login from "./components/Login";
 import Governance from "./components/Governance";
 import Semantic from "./components/Semantic";
 import Jobs from "./components/Jobs";
 import Kag from "./components/Kag";
 import PyBuild from "./components/PyBuild";
-import Pipelines from "./components/Pipelines";
 import LearnedRules from "./components/LearnedRules";
 import Memory from "./components/Memory";
 import QueryLibrary from "./components/QueryLibrary";
+import Visuals from "./components/Visuals";
 import RedTeam from "./components/RedTeam";
 import Sessions from "./components/Sessions";
 import Skills from "./components/Skills";
@@ -57,15 +56,37 @@ import Sidebar from "./components/Sidebar";
 // element in an unkeyed RenderedRoute, so moving between the two keeps the
 // same Chat instance mounted — which matters because onConversationCreated
 // fires mid-stream on the first answer; a remount would drop it.
-function ChatPage({ modelsEpoch, onConversationCreated }) {
+function ChatPage({ modelsEpoch, onConversationCreated, onConversationMissing }) {
   const { conversationId = null } = useParams();
   const navigate = useNavigate();
   return (
     <Chat
       conversationId={conversationId}
       onConversationCreated={onConversationCreated}
+      onConversationMissing={onConversationMissing}
       onOpenDashboard={(id) => navigate(id ? `/dashboards/${id}` : "/dashboards")}
       modelsEpoch={modelsEpoch}
+    />
+  );
+}
+
+// "/visuals" and "/visuals/c/:conversationId": the D3 & artifacts window — the
+// same Chat, in visual mode. One element for both routes, for the same reason
+// as ChatPage: the first answer creates the conversation mid-stream.
+function VisualChatPage({ modelsEpoch, onConversationCreated, onConversationMissing, recent }) {
+  const { conversationId = null } = useParams();
+  const navigate = useNavigate();
+  return (
+    <Chat
+      conversationId={conversationId}
+      onConversationCreated={onConversationCreated}
+      onConversationMissing={onConversationMissing}
+      onOpenDashboard={(id) => navigate(id ? `/dashboards/${id}` : "/dashboards")}
+      modelsEpoch={modelsEpoch}
+      visualMode
+      onOpenCharts={() => navigate("/visuals/charts")}
+      recent={recent}
+      onOpenConversation={(id) => navigate(`/visuals/c/${id}`)}
     />
   );
 }
@@ -84,6 +105,13 @@ export default function App() {
   const [convsLoaded, setConvsLoaded] = useState(false);
   // The active conversation IS the URL; nothing else may hold it.
   const activeId = useMatch("/c/:conversationId")?.params.conversationId ?? null;
+  // A D3 & artifacts conversation is highlighted in the sidebar too, but kept
+  // out of activeId: that one is restored on reload into the ordinary chat.
+  const visualId = useMatch("/visuals/c/:conversationId")?.params.conversationId ?? null;
+  const openConversation = (id) => {
+    const conv = conversations.find((c) => c.id === id);
+    navigate(isVisualConversation(conv) ? `/visuals/c/${id}` : `/c/${id}`);
+  };
   const onChatRoot = location.pathname === "/";
   const convKey = "studio_conv:" + (user?.id || "");
 
@@ -166,6 +194,18 @@ export default function App() {
     <ChatPage
       modelsEpoch={modelsEpoch}
       onConversationCreated={(id) => { navigate(`/c/${id}`); refresh(); }}
+      // A link to a conversation that is gone is replaced, so Back does not
+      // return to it; the sidebar drops it now rather than at the next poll.
+      onConversationMissing={() => { navigate("/", { replace: true }); refresh(); }}
+    />
+  );
+  const visualChat = (
+    <VisualChatPage
+      modelsEpoch={modelsEpoch}
+      // What the D3 & artifacts home lists under Recent: its own conversations.
+      recent={conversations.filter(isVisualConversation)}
+      onConversationCreated={(id) => { navigate(`/visuals/c/${id}`); refresh(); }}
+      onConversationMissing={() => { navigate("/visuals", { replace: true }); refresh(); }}
     />
   );
 
@@ -180,27 +220,27 @@ export default function App() {
       {sidebarOpen && (
       <Sidebar
         conversations={conversations}
-        activeId={activeId}
-        onSelect={(id) => navigate(`/c/${id}`)}
+        activeId={activeId || visualId}
+        onSelect={openConversation}
         onNew={home}
         onRefresh={refresh}
         onCollapse={() => setSidebarOpen(false)}
         onDelete={async (id) => {
           await api(`/conversations/${id}`, { method: "DELETE" });
           if (id === activeId) navigate("/");
+          if (id === visualId) navigate("/visuals");
           refresh();
         }}
         onActivity={() => setShowActivity(true)}
         onDashboards={go("/dashboards")}
         onQueries={go("/queries")}
-        onPipelines={go("/pipelines")}
+        onVisuals={go("/visuals")}
         onGovernance={go("/governance")}
         onSemantic={go("/semantic")}
         onJobs={go("/jobs")}
         onPyBuild={go("/py")}
         onSessions={go("/sessions")}
         onAgents={go("/agents")}
-        onFlow={go("/flow")}
         onSkills={go("/skills")}
         onMemory={go("/memory")}
         onLearnedRules={go("/learned-rules")}
@@ -226,7 +266,6 @@ export default function App() {
         <Route path="/autopilot" element={<Autopilot user={user} onClose={home} onOpenJobs={go("/jobs")} />} />
         <Route path="/kag" element={<Kag user={user} onClose={home} />} />
         <Route path="/toolbuilder" element={<ToolBuilder onClose={home} onOpenJobs={go("/jobs")} />} />
-        <Route path="/flow" element={<Flow onClose={home} onOpenJobs={go("/jobs")} />} />
         <Route path="/agents" element={<Agents onClose={home} />} />
         <Route path="/redteam" element={<RedTeam user={user} onClose={home} />} />
         <Route
@@ -246,8 +285,11 @@ export default function App() {
         <Route path="/jobs" element={<Jobs onClose={home} />} />
         <Route path="/governance" element={<Governance onClose={home} />} />
         <Route path="/semantic" element={<Semantic user={user} onClose={home} />} />
-        <Route path="/pipelines" element={<Pipelines onClose={home} />} />
         <Route path="/queries" element={<QueryLibrary onClose={home} />} />
+        <Route path="/visuals" element={visualChat} />
+        <Route path="/visuals/c/:conversationId" element={visualChat} />
+        <Route path="/visuals/charts"
+               element={<Visuals onClose={go("/visuals")} onOpenChat={openConversation} />} />
         <Route
           path="/dashboards"
           element={<DashboardList onOpen={(id) => navigate(`/dashboards/${id}`)} onClose={home} />}

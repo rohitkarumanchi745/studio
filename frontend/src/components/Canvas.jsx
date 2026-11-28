@@ -4,8 +4,31 @@
 // here is a LOCAL copy — source tables are never modified.
 import { useMemo, useState } from "react";
 import { api } from "../api";
-import ChartView, { LABELS, computeFit } from "./ChartView";
+import ChartView, { LABELS, chartImage, computeFit } from "./ChartView";
 import EncodingShelf, { deriveRenderData } from "./EncodingShelf";
+import { downloadReport, downloadTable } from "../exporting";
+
+/** The canvas as a report: every view's chart (as edited), data and SQL. */
+export function canvasReport(state, title) {
+  const panels = state.panels || [];
+  return {
+    title,
+    subtitle: state.source && state.source !== "*" ? state.source : undefined,
+    sections: panels.map((p, i) => {
+      // One view draws through the encoding shelf (a Color channel may pivot it).
+      const rd = panels.length === 1 && p.chart ? deriveRenderData(p.columns, p.rows, p.chart)
+        : { columns: p.columns, rows: p.rows, spec: p.chart };
+      return {
+        title: p.chart?.title || (panels.length > 1 ? `View ${i + 1}` : "Result"),
+        image: chartImage(rd.columns, rd.rows, rd.spec),
+        columns: p.columns || [],
+        rows: p.rows || [],
+        sql: p.sql || null,
+        source: state.source && state.source !== "*" ? state.source : null,
+      };
+    }),
+  };
+}
 
 export default function Canvas({ state, setState, onClose, chatOpen, onToggleChat, conversationId, tableLabel, onNewVersion, onOpenDashboard }) {
   const { panels, selected, note, original } = state;
@@ -54,26 +77,37 @@ export default function Canvas({ state, setState, onClose, chatOpen, onToggleCha
           source: state.source,
           table: tableLabel,
           sql: cur.sql,
+          parent_message_id: state.parentMessageId,
+          parent_panel_index: selected,
         }),
       });
-      // A composed sheet returns every chart it wants shown, so it replaces
-      // the sheet. A single-chart edit still patches just the selected panel.
-      const composed = d.panels?.length > 1 || (d.panels?.length === 1 && panels.length === 1 && d.panels[0].sql);
-      const next = composed
+      // A saved version returns the complete server-bound sheet with the
+      // selected frame replaced; use it verbatim so its next parent index
+      // matches what the server persisted. Local-only edits retain the old
+      // patch/compose behavior.
+      const persisted = Boolean(conversationId && d.message_id && d.message && d.panels);
+      const composed = !persisted && (d.panels?.length > 1 || (d.panels?.length === 1 && panels.length === 1 && d.panels[0].sql));
+      const next = persisted
         ? d.panels
-        : panels.map((p, i) =>
-            i === selected ? { ...p, columns: d.columns, rows: d.rows, chart: d.chart } : p
-          );
+        : composed
+          ? d.panels
+          : panels.map((p, i) =>
+              i === selected ? { ...p, columns: d.columns, rows: d.rows, chart: d.chart } : p
+            );
+      const nextSelected = persisted ? Math.min(selected, next.length - 1) : composed ? 0 : selected;
       setState({
         ...state,
         panels: next,
-        selected: composed ? 0 : selected,
-        original: composed ? next.map((p) => ({ ...p, rows: (p.rows ?? []).map((r) => [...r]) })) : original,
+        selected: nextSelected,
+        original: (persisted || composed)
+          ? next.map((p) => ({ ...p, rows: (p.rows ?? []).map((r) => [...r]) }))
+          : original,
         note: d.note + (d.warnings?.length ? ` (${d.warnings.length} warning${d.warnings.length > 1 ? "s" : ""})` : ""),
+        parentMessageId: d.message_id || state.parentMessageId,
       });
       // Each edit is a NEW version: it appears as its own chat message, so
       // the previous chart stays intact in the history.
-      if (d.message && onNewVersion) onNewVersion(d.message);
+      if (d.message && onNewVersion) onNewVersion({ ...d.message, message_id: d.message_id });
       setInstruction("");
     } catch (err) {
       setState({ ...state, note: `Edit failed: ${err.message}` });
@@ -119,6 +153,20 @@ export default function Canvas({ state, setState, onClose, chatOpen, onToggleCha
     }
   }
 
+  async function save(kind) {
+    const title = cur?.chart?.title || "Canvas";
+    setState((s) => ({ ...s, note: kind === "report" ? "Building the report…" : "Preparing the file…" }));
+    try {
+      const name = kind === "report"
+        ? await downloadReport(canvasReport(state, panels.length > 1 ? `${panels.length} views` : title))
+        : await downloadTable(kind, { title, columns: cur.columns, rows: cur.rows, sql: cur.sql,
+                                      source: state.source });
+      setState((s) => ({ ...s, note: `Saved ${name}.` }));
+    } catch (e) {
+      setState((s) => ({ ...s, note: `Download failed: ${e.message}` }));
+    }
+  }
+
   function reset() {
     setState({
       ...state,
@@ -153,6 +201,18 @@ export default function Canvas({ state, setState, onClose, chatOpen, onToggleCha
           <button className="chip" onClick={pin} disabled={busy} title="Pin this chart to a dashboard">
             📌 pin
           </button>
+          {cur?.rows?.length > 0 && (
+            <>
+              <button className="chip" onClick={() => save("csv")}
+                      title="Download this view's data, edits included, as CSV">⬇ CSV</button>
+              <button className="chip" onClick={() => save("xlsx")}
+                      title="Download this view's data, edits included, as an Excel workbook">⬇ Excel</button>
+              <button className="chip" onClick={() => save("report")}
+                      title="Download every view — charts, data and SQL — as one HTML page (print it to PDF)">
+                ⬇ Report
+              </button>
+            </>
+          )}
           <button className="chip" onClick={reset}>reset edits</button>
           {onToggleChat && (
             <button className="chip" onClick={onToggleChat}>
@@ -196,7 +256,11 @@ export default function Canvas({ state, setState, onClose, chatOpen, onToggleCha
           >
             {(() => {
               const rd = deriveRenderData(cur.columns, cur.rows, spec);
-              return <ChartView columns={rd.columns} rows={rd.rows} chart={rd.spec} tall />;
+              // The visual draws the panel's own rows; the chart may draw a
+              // reshaped copy (a Color channel pivots the data).
+              const visual = cur.visual && { ...cur.visual, columns: cur.columns, rows: cur.rows };
+              return <ChartView columns={rd.columns} rows={rd.rows} chart={rd.spec}
+                                visual={visual} engine={cur.engine} tall />;
             })()}
           </EncodingShelf>
         ) : (
@@ -207,7 +271,8 @@ export default function Canvas({ state, setState, onClose, chatOpen, onToggleCha
                 className={"panel" + (i === selected ? " panel-selected" : "")}
                 onClick={() => setState({ ...state, selected: i })}
               >
-                <ChartView columns={p.columns} rows={p.rows} chart={p.chart} />
+                <ChartView columns={p.columns} rows={p.rows} chart={p.chart} visual={p.visual}
+                           engine={p.engine} />
               </div>
             ))}
           </div>

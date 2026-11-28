@@ -1,4 +1,7 @@
 // ECharts renderer covering the Power BI / Tableau-style catalog (22 types),
+// plus the D3-only types (network, beeswarm, calendar, circle packing, and
+// the maps — routes, places, shaded regions), which always draw with D3
+// because no other engine here can.
 // with a grouped type picker per chart. Palette + mark rules follow the
 // validated dark-surface reference palette: fixed categorical order, 2px lines,
 // rounded bar data-ends, ink-colored text, recessive grid, tooltips on.
@@ -11,23 +14,41 @@ import {
 import { applyFormat } from "./renderers/format";
 import PlotlyView, { PLOTLY_TYPES } from "./renderers/PlotlyView";
 import VegaView, { VEGA_TYPES } from "./renderers/VegaView";
+import ArtifactView, { downloadArtifact } from "./renderers/ArtifactView";
+import { base64Text, downloadPng } from "../exporting";
+import VisualControls from "./VisualControls";
+import VizFrame from "./VizFrame";
+import { EMPTY_STATE, applyControls, availableValues, detectControls, emptyNote } from "./visualFilters";
+import D3View, {
+  D3_ONLY, D3_TYPES, LIMITS as D3_LIMITS, beeswarmData, calendarData, d3Type, networkData,
+  packData,
+} from "./renderers/D3View";
+import { choroplethData, pointMapData, routeMapData } from "./renderers/geo";
+import MiniChart from "./MiniChart";
+import { recommendViews } from "./recommend";
 
 const ENGINES = [
   ["echarts", "ECharts"],
   ["plotly", "Plotly"],
   ["vega", "Altair"],
+  ["d3", "D3"],
 ];
 
 const TYPE_GROUPS = [
   ["Comparison", ["bar", "hbar", "stacked_bar", "combo"]],
-  ["Trend", ["line", "area", "stacked_area"]],
-  ["Part-to-whole", ["pie", "donut", "treemap", "funnel"]],
-  ["Distribution", ["histogram", "boxplot"]],
-  ["Relationship", ["scatter", "bubble", "heatmap", "radar"]],
+  ["Trend", ["line", "area", "stacked_area", "calendar"]],
+  ["Part-to-whole", ["pie", "donut", "treemap", "funnel", "circle_pack"]],
+  ["Distribution", ["histogram", "boxplot", "beeswarm"]],
+  ["Relationship", ["scatter", "bubble", "heatmap", "radar", "network"]],
   ["Flow & bridge", ["waterfall", "sankey"]],
+  ["Maps", ["route_map", "point_map", "choropleth"]],
   ["KPI", ["kpi", "gauge"]],
   ["Data", ["table"]],
 ];
+// The picker in d3Only mode: the same groups, holding what D3 draws (all of it).
+const D3_GROUPS = TYPE_GROUPS
+  .map(([g, ts]) => [g, ts.filter((t) => D3_TYPES.has(t))])
+  .filter(([, ts]) => ts.length);
 export const LABELS = {
   bar: "Bar", hbar: "Horizontal bar", stacked_bar: "Stacked bar", combo: "Combo (bar+line)",
   line: "Line", area: "Area", stacked_area: "Stacked area",
@@ -36,6 +57,10 @@ export const LABELS = {
   scatter: "Scatter", bubble: "Bubble", heatmap: "Heatmap", radar: "Radar",
   waterfall: "Waterfall", sankey: "Sankey",
   kpi: "KPI card", gauge: "Gauge", table: "Table",
+  // Drawn by D3 whichever engine is picked.
+  network: "Network (D3)", beeswarm: "Beeswarm (D3)", calendar: "Calendar heatmap (D3)",
+  circle_pack: "Circle packing (D3)",
+  route_map: "Route map (D3)", point_map: "Point map (D3)", choropleth: "Choropleth (D3)",
 };
 
 
@@ -110,34 +135,214 @@ export function computeFit(columns, rows, spec) {
         return { ok: false, reason: "too many distinct categories for a heatmap" };
       return { ok: true };
     })(),
+    // The D3 types: a builder that returns data means the chart can draw it.
+    network: (() => {
+      if (xi < 0 || yis.length < 1 || kinds[yis[0]] === "num")
+        return { ok: false, reason: "needs source + target category columns (optional weight)" };
+      return ok(spec && networkData(columns, rows, spec),
+                `needs links between ≤${D3_LIMITS.networkNodes} distinct nodes`);
+    })(),
+    beeswarm: ok(spec && beeswarmData(columns, rows, spec),
+                 `needs a numeric column, ≤${D3_LIMITS.beeswarm} rows and ≤12 groups`),
+    calendar: ok(spec && calendarData(columns, rows, spec),
+                 `needs a date column + numeric value spanning ≤3 years`),
+    circle_pack: ok(spec && packData(columns, rows, spec),
+                    `needs a category column + positive values (≤${D3_LIMITS.packLeaves})`),
+    // Maps: places by coordinates, or by country / US state name or code.
+    route_map: ok(spec && routeMapData(columns, rows, spec),
+                  "needs where each trip starts and ends — origin and destination latitude/"
+                  + "longitude (from_lat/from_lon → to_lat/to_lon), or origin and destination "
+                  + "countries / US states"),
+    point_map: ok(spec && pointMapData(columns, rows, spec),
+                  "needs latitude/longitude columns, or a column of countries / US states"),
+    choropleth: ok(spec && choroplethData(columns, rows, spec),
+                   "needs a column of countries or US states (and a value to shade by)"),
   };
   return fit;
 }
 
+/**
+ * A spec for a result that came without one — the agent answered without
+ * proposing a chart (a single count, say). x is the first text column (else
+ * the first column), y the numbers; one row with a number reads as a KPI,
+ * anything else as a table. Every type in the picker then has something to
+ * draw from. Exported for tests.
+ */
+export function defaultSpec(columns, rows) {
+  const first = rows?.[0] || [];
+  const numeric = (i) => typeof first[i] === "number";
+  const xi = Math.max(0, columns.findIndex((_, i) => !numeric(i)));
+  let y = columns.filter((_, i) => i !== xi && numeric(i)).slice(0, 4);
+  if (!y.length) y = columns.filter((_, i) => numeric(i)).slice(0, 1);
+  return { type: rows?.length === 1 && y.length ? "kpi" : "table", x: columns[xi], y };
+}
+
+/**
+ * A chart as an SVG data URL, drawn by ECharts with no screen at all (its
+ * server-side renderer) — what a report embeds, so a chart is in the report
+ * even when it is not open anywhere. null for a table, a KPI card, a type
+ * the data does not fit, or one only D3 draws.
+ */
+export function chartImage(columns, rows, chart, { width = 900, height = 420 } = {}) {
+  if (!chart || !columns?.length || !rows?.length) return null;
+  const type = chart.type || "table";
+  const spec = { ...chart, type };
+  if (computeFit(columns, rows, spec)[type]?.ok === false) return null;
+  let option;
+  try {
+    option = buildOption(columns, rows, spec);
+    if (!option) return null;
+    const res = applyFormat(option, spec, { columns, rows });
+    option = res?.option || res || option;
+  } catch {
+    return null;
+  }
+  const inst = echarts.init(null, null, { renderer: "svg", ssr: true, width, height });
+  try {
+    inst.setOption({ ...option, animation: false, backgroundColor: "#ffffff" });
+    return `data:image/svg+xml;base64,${base64Text(inst.renderToSVGString())}`;
+  } catch {
+    return null;
+  } finally {
+    inst.dispose();
+  }
+}
+
 export default function ChartView({
-  columns, rows, chart, tall, plain,
+  columns: answerColumns, rows: answerRows, chart: answerChart, tall, plain,
+  // A custom visual the agent wrote as code (backend app/visuals.py): shown
+  // in its sandbox by default, with the ordinary chart one click away. Its
+  // code was written for the panel's ORIGINAL columns, so visual.columns /
+  // visual.rows, when given, are what it draws — not a reshaped copy.
+  visual,
+  // The engine chosen for THIS chart on the Visuals screen; it overrides the
+  // browser-wide default (the toolbar can still switch for this session).
+  engine: chosenEngine,
+  // The D3 & artifacts window: draw with D3 alone — no engine picker, the
+  // types D3 draws, and the KPI and table drawn by D3 as well.
+  d3Only = false,
   // Dashboard tile props: identify the tile, apply a cross-filter highlight,
   // report clicks upward, and surface format warnings. All optional.
   tileId, highlight, onSelect, onWarnings,
 }) {
-  const [type, setType] = useState(chart?.type || "table");
-  useEffect(() => setType(chart?.type || "table"), [chart]);
+  // The D3 window: a view picked from "All the ways to see this" — its own
+  // (summarized) data and spec — is drawn in place of the answer's chart
+  // until the reader goes back; new answer data starts from the answer again.
+  const [picked, setPicked] = useState(null);
+  useEffect(() => setPicked(null), [answerColumns, answerRows, answerChart]);
+  const columns = picked ? picked.columns : answerColumns;
+  const rows = picked ? picked.rows : answerRows;
+  const chart = picked ? picked.spec : answerChart;
+  // Every view the answer's data can make, read from the data (recommend.js).
+  const ways = useMemo(() => (d3Only ? recommendViews(answerColumns, answerRows) : []),
+                       [d3Only, answerColumns, answerRows]);
 
-  const [engine, setEngine] = useState(localStorage.getItem("studio_renderer") || "echarts");
+  // No chart with the result: one is made from the data, so the type picker
+  // always has something to switch (and the D3 window something to draw).
+  const fallback = useMemo(() => (chart || !columns?.length ? null : defaultSpec(columns, rows)),
+                           [chart, columns, rows]);
+  const pickType = (t) => (d3Only ? d3Type(t) : t || "table");
+  const [type, setType] = useState(pickType(chart?.type || fallback?.type));
+  useEffect(() => setType(pickType(chart?.type || fallback?.type)), [chart, fallback]);
 
-  const spec = useMemo(() => (chart ? { ...chart, type } : null), [chart, type]);
+  const [engine, setEngine] = useState(
+    d3Only ? "d3" : chosenEngine || localStorage.getItem("studio_renderer") || "echarts");
+  useEffect(() => { if (chosenEngine && !d3Only) setEngine(chosenEngine); }, [chosenEngine, d3Only]);
+
+  const spec = useMemo(() => {
+    const base = chart || fallback;
+    return base ? { ...base, type } : null;
+  }, [chart, fallback, type]);
+
+  const [showVisual, setShowVisual] = useState(true);
+  const [showCode, setShowCode] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const bodyRef = useRef(null);         // the drawn chart, for ⬇ PNG
+  useEffect(() => { setShowVisual(true); setShowCode(false); setSaveError(""); }, [visual?.code]);
+
+  // The D3 & artifacts window puts a filter bar over every visual — a date
+  // range, category pickers, top N — read off the rows it already has, and
+  // draws what is left with motion. A custom visual gets the same bar and
+  // the filtered rows of its own (original) columns.
+  const artifact = Boolean(visual?.code && showVisual);
+  const baseColumns = artifact ? visual.columns || columns : columns;
+  const baseRows = artifact ? visual.rows || rows : rows;
+  const controls = useMemo(() => (d3Only ? detectControls(baseColumns, baseRows, spec) : null),
+                           [d3Only, baseColumns, baseRows, spec]);
+  const [filters, setFilters] = useState(EMPTY_STATE);
+  useEffect(() => setFilters(EMPTY_STATE), [baseColumns, baseRows]);
+  const shownRows = useMemo(
+    () => (controls ? applyControls(baseColumns, baseRows || [], controls, filters) : baseRows),
+    [controls, baseColumns, baseRows, filters]);
+  // What each category picker offers: the values the other filters leave.
+  const available = useMemo(
+    () => (controls ? Object.fromEntries(controls.categories.map((c) => [
+      c.column, availableValues(baseColumns, baseRows || [], controls, filters, c.column)])) : null),
+    [controls, baseColumns, baseRows, filters]);
 
   if (!columns?.length || !rows?.length) return null;
+
+  const filterBar = controls && (
+    <VisualControls controls={controls} state={filters} shown={shownRows.length} available={available}
+                    total={(baseRows || []).length} onChange={(s) => setFilters(s || EMPTY_STATE)} />
+  );
+  const nothingLeft = d3Only && !shownRows.length && (
+    <div className="chart-note">{emptyNote(controls, filters)}</div>
+  );
+
+  if (visual?.code && showVisual) {
+    return (
+      <div className="chartview">
+        {!plain && (
+          <div className="chart-toolbar">
+            <span className="chart-title">
+              {visual.title || chart?.title || "Custom visual"}{" "}
+              <span className="artifact-badge" title="Written as code by the agent; runs sandboxed">
+                ✨ custom D3
+              </span>
+            </span>
+            <span className="toolbar-selects">
+              <button className="chip" onClick={() => setShowCode(!showCode)}>
+                {showCode ? "hide code" : "‹/› code"}
+              </button>
+              <button className="chip" title="Save as one HTML file that opens anywhere, offline"
+                onClick={() => downloadArtifact({ visual, columns: visual.columns || columns,
+                                                  rows: visual.rows || rows })
+                  .catch((e) => setSaveError(String(e?.message || e)))}>
+                ⬇ HTML
+              </button>
+              <button className="chip" onClick={() => setShowVisual(false)}>chart view</button>
+            </span>
+          </div>
+        )}
+        {visual.explanation && <div className="meta artifact-note">{visual.explanation}</div>}
+        {saveError && <div className="chart-note">Could not save the file: {saveError}</div>}
+        {filterBar}
+        {nothingLeft || (d3Only ? (
+          <VizFrame title={visual.title || chart?.title}>
+            <ArtifactView visual={visual} columns={baseColumns} rows={shownRows} fill />
+          </VizFrame>
+        ) : (
+          <ArtifactView visual={visual} columns={baseColumns} rows={shownRows} tall={tall} />
+        ))}
+        {showCode && <pre className="artifact-code">{visual.code}</pre>}
+      </div>
+    );
+  }
 
   const fit = computeFit(columns, rows, spec);
   const typeOk = fit[type]?.ok !== false;
   // The chosen engine draws the chart when it supports the type; otherwise
   // ECharts (which covers the full catalog) steps in.
   const drawEngine =
-    engine === "plotly" && PLOTLY_TYPES.has(type) ? "plotly"
+    D3_ONLY.has(type) || (d3Only && D3_TYPES.has(type)) ? "d3"
+    : engine === "plotly" && PLOTLY_TYPES.has(type) ? "plotly"
     : engine === "vega" && VEGA_TYPES.has(type) ? "vega"
+    : engine === "d3" && D3_TYPES.has(type) ? "d3"
     : "echarts";
-  const plottable = typeOk && spec && type !== "table" && type !== "kpi";
+  // In the D3 window D3 draws the KPI and the table too; elsewhere they are the
+  // KPI card and the data table.
+  const plottable = typeOk && spec && (d3Only || (type !== "table" && type !== "kpi"));
   let option = plottable && drawEngine === "echarts" ? buildOption(columns, rows, spec) : null;
   if (option) {
     // spec.format is declarative (number formats, labels, axis titles,
@@ -162,6 +367,12 @@ export default function ChartView({
       <div className="chart-toolbar">
         <span className="chart-title">{chart?.title || "Result"}</span>
         <span className="toolbar-selects">
+        {visual?.code && (
+          <button className="chip" onClick={() => setShowVisual(true)}>✨ custom visual</button>
+        )}
+        {d3Only ? (
+          <span className="artifact-badge" title="Everything here is drawn with D3">D3</span>
+        ) : (
         <select
           className="type-select"
           value={engine}
@@ -172,8 +383,16 @@ export default function ChartView({
             <option key={v} value={v}>{l}</option>
           ))}
         </select>
+        )}
+        {plottable && !(typeOk && type === "kpi" && !d3Only) && (
+          <button className="chip" title="Save this chart as a PNG image"
+            onClick={() => downloadPng(bodyRef.current, chart?.title || LABELS[type])
+              .catch((e) => setSaveError(String(e?.message || e)))}>
+            ⬇ PNG
+          </button>
+        )}
         <select className="type-select" value={type} onChange={(e) => setType(e.target.value)}>
-          {TYPE_GROUPS.map(([g, ts]) => (
+          {(d3Only ? D3_GROUPS : TYPE_GROUPS).map(([g, ts]) => (
             <optgroup key={g} label={g}>
               {ts.map((t) => (
                 <option key={t} value={t} title={fit[t]?.reason}>
@@ -186,10 +405,13 @@ export default function ChartView({
         </span>
       </div>
       )}
+      {filterBar}
+      {saveError && <div className="chart-note">Could not save the image: {saveError}</div>}
       {!typeOk && (
         <div className="chart-note">
-          {LABELS[type]} doesn’t fit this data — {fit[type]?.reason}. Showing the table;
-          pick a compatible type or reshape the data with a prompt.
+          {LABELS[type]} doesn’t fit this data — {fit[type]?.reason}.
+          {d3Only ? " Showing the table; pick another D3 chart above, or ask for a custom visual."
+            : " Showing the table; pick a compatible type or reshape the data with a prompt."}
         </div>
       )}
       {plottable && engine !== "echarts" && drawEngine === "echarts" && (
@@ -198,18 +420,81 @@ export default function ChartView({
           with ECharts instead.
         </div>
       )}
-      {typeOk && type === "kpi" && spec ? (
+      <div className="chart-body" ref={bodyRef}>
+      {typeOk && type === "kpi" && spec && !d3Only ? (
         <KpiCard columns={columns} rows={rows} spec={spec} />
       ) : plottable && drawEngine === "plotly" ? (
         <PlotlyView columns={columns} rows={rows} spec={spec} tall={tall} />
       ) : plottable && drawEngine === "vega" ? (
         <VegaView columns={columns} rows={rows} spec={spec} tall={tall} />
-      ) : option ? (
+      ) : nothingLeft ? nothingLeft : d3Only && spec ? (
+        // The D3 & artifacts window: the reader sizes the visual (VizFrame).
+        // A type the data does not fit is never an empty box: D3 draws the
+        // table instead, under the note that says so.
+        <VizFrame title={chart?.title} fit={!plottable || spec.type === "table"}>
+          <D3View columns={columns} rows={shownRows} spec={plottable ? spec : { ...spec, type: "table" }}
+                  fill motion />
+        </VizFrame>
+      ) : plottable && drawEngine === "d3" ? (
+        <D3View columns={columns} rows={d3Only ? shownRows : rows} spec={spec} tall={tall}
+                motion={d3Only} />
+      ) : d3Only ? null : option ? (
         <Echart option={option} tall={tall} spec={spec} onSelect={onSelect} tileId={tileId} />
       ) : (
         <DataTable columns={columns} rows={rows} />
       )}
+      </div>
+      {d3Only && ways.length > 0 && (
+        <ViewGallery ways={ways} picked={picked}
+                     onPick={(v) => { setPicked(v); setType(pickType(v.type)); }}
+                     onBack={() => { setPicked(null); setType(pickType(answerChart?.type || defaultSpec(answerColumns, answerRows).type)); }} />
+      )}
     </div>
+  );
+}
+
+/** The views among `ways` that draw: each one's fit check passes for its own data. */
+export function drawableViews(ways) {
+  return ways.filter((v) => computeFit(v.columns, v.rows, v.spec)[v.type]?.ok !== false);
+}
+
+/**
+ * The D3 window: under each answer, every chart its data can make — each
+ * built for what it shows (recommend.js) and drawn small from its own data —
+ * so the reader sees all the ways to look at it at once. Picking one draws it
+ * above; "back" returns to the answer's chart.
+ */
+function ViewGallery({ ways, picked, onPick, onBack }) {
+  const views = useMemo(() => drawableViews(ways), [ways]);
+  const [open, setOpen] = useState(true);
+  if (!views.length) return null;
+  return (
+    <section className="view-gallery" aria-label="All the ways to see this">
+      <div className="view-gallery-top">
+        <button type="button" className="view-gallery-head" onClick={() => setOpen(!open)}
+                aria-expanded={open}>
+          <span>{open ? "▾" : "▸"} All the ways to see this</span>
+          <span className="meta">{views.length} views of this data</span>
+        </button>
+        {picked && (
+          <button type="button" className="chip view-gallery-back" onClick={onBack}>
+            ↺ Back to the answer's chart
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="view-gallery-strip">
+          {views.map((v) => (
+            <button key={v.key} type="button" title={v.title} aria-pressed={picked?.key === v.key}
+                    className={"view-card" + (picked?.key === v.key ? " is-on" : "")} onClick={() => onPick(v)}>
+              <MiniChart columns={v.columns} rows={v.rows} chart={v.spec} height={88} />
+              <span className="view-card-label">{LABELS[v.type].replace(/ \(D3\)$/, "")}</span>
+              <span className="view-card-title">{v.title}</span>
+            </button>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 
